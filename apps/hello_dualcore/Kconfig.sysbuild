@@ -1,0 +1,5 @@
+source "share/sysbuild/Kconfig"
+
+config ULP_REMOTE_BOARD
+	string
+	default "esp32s31_function_coreboard/esp32s31/lpcore" if $(BOARD) = "esp32s31_function_coreboard"

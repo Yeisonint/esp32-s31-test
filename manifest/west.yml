@@ -1,0 +1,23 @@
+manifest:
+  self:
+    path: manifest
+
+  remotes:
+    - name: zephyrproject-rtos
+      url-base: https://github.com/zephyrproject-rtos
+
+  projects:
+    - name: zephyr
+      remote: zephyrproject-rtos
+      # Temporarily tracks Zephyr PR #127887 (ESP32-S31 RGMII Ethernet + YT8531 PHY)
+      # until merged into main.
+      revision: refs/pull/127887/head
+      path: zephyr
+      import:
+        name-allowlist:
+          - hal_espressif
+          - lvgl
+          - mcuboot
+          - mbedtls
+          - tf-psa-crypto
+          - picolibc

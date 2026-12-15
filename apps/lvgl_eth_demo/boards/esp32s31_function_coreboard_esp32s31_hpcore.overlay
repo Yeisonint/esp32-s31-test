@@ -1,0 +1,129 @@
+/*
+ * Copyright (c) 2026
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+#include <zephyr/dt-bindings/display/panel.h>
+#include <zephyr/dt-bindings/gpio/gpio.h>
+#include <zephyr/dt-bindings/i2c/i2c.h>
+#include <zephyr/dt-bindings/pinctrl/esp32s31-pinctrl.h>
+
+/ {
+	chosen {
+		zephyr,console = &usb_serial;
+		zephyr,shell-uart = &usb_serial;
+		zephyr,display = &ili9341;
+	};
+
+	zephyr,user {
+		tft-bl-gpios = <&gpio1 17 GPIO_ACTIVE_HIGH>;  /* GPIO49 */
+		touch-cs-gpios = <&gpio1 14 GPIO_ACTIVE_LOW>; /* GPIO46 */
+	};
+
+	mipi_dbi_tft: mipi_dbi_tft {
+		compatible = "zephyr,mipi-dbi-spi";
+		spi-dev = <&spi2>;
+		dc-gpios = <&gpio1 16 GPIO_ACTIVE_HIGH>;  /* GPIO48 */
+		reset-gpios = <&gpio1 15 GPIO_ACTIVE_LOW>; /* GPIO47 */
+		write-only;
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		ili9341: ili9341@0 {
+			compatible = "ilitek,ili9341";
+			reg = <0>;
+			mipi-max-frequency = <DT_FREQ_M(8)>;
+			mipi-mode = "MIPI_DBI_MODE_SPI_4WIRE";
+			width = <240>;
+			height = <320>;
+			rotation = <0>;
+			pixel-format = <PANEL_PIXEL_FORMAT_RGB_565X>;
+			pwctrlb = [00 d9 30];
+			pwseqctrl = [64 03 12 81];
+			timctrla = [85 10 78];
+			pwctrla = [39 2c 00 34 02];
+			pumpratioctrl = [20];
+			timctrlb = [00 00];
+			pwctrl1 = [21];
+			pwctrl2 = [12];
+			vmctrl1 = [32 3c];
+			vmctrl2 = [c1];
+			frmctr1 = [00 18];
+			disctrl = [0a a2 27 04];
+			enable3g = [00];
+			gamset = [01];
+			pgamctrl = [0f 20 1e 09 12 0b 50 ba 44 09 14 05 23 21 00];
+			ngamctrl = [00 19 19 00 12 07 2d 28 3f 02 0a 08 25 2d 0f];
+		};
+	};
+};
+
+&usb_serial {
+	status = "okay";
+};
+
+/*
+ * Disable default TWAI0 peripheral because GPIO44 (TWAI0_TX) and GPIO45
+ * (TWAI0_RX) are used by SSD1306 I2C1 SDA and ILI9341 SPI2 CS respectively.
+ */
+&twai0 {
+	status = "disabled";
+};
+
+&pinctrl {
+	spi2_display_default: spi2_display_default {
+		group1 {
+			pinmux = <SPIM2_SCLK_GPIO36>,
+				 <SPIM2_MOSI_GPIO35>,
+				 <SPIM2_MISO_GPIO37>;
+		};
+	};
+
+	i2c1_oled_default: i2c1_oled_default {
+		group1 {
+			pinmux = <I2C1_SDA_GPIO44>,
+				 <I2C1_SCL_GPIO42>;
+			bias-pull-up;
+			drive-open-drain;
+			output-high;
+		};
+	};
+};
+
+&dma_axi {
+	status = "okay";
+};
+
+&spi2 {
+	#address-cells = <1>;
+	#size-cells = <0>;
+	dma-enabled;
+	dmas = <&dma_axi 0>, <&dma_axi 1>;
+	dma-names = "rx", "tx";
+	pinctrl-0 = <&spi2_display_default>;
+	pinctrl-names = "default";
+	cs-gpios = <&gpio1 13 GPIO_ACTIVE_LOW>, /* GPIO45: ILI9341 CS */
+		   <&gpio1 14 GPIO_ACTIVE_LOW>; /* GPIO46: XPT2046 T_CS */
+	status = "okay";
+};
+
+&i2c1 {
+	clock-frequency = <I2C_BITRATE_FAST>;
+	pinctrl-0 = <&i2c1_oled_default>;
+	pinctrl-names = "default";
+	status = "okay";
+
+	ssd1306: ssd1306@3c {
+		compatible = "solomon,ssd1306";
+		reg = <0x3c>;
+		width = <128>;
+		height = <32>;
+		segment-offset = <0>;
+		page-offset = <0>;
+		display-offset = <0>;
+		multiplex-ratio = <31>;
+		com-sequential;
+		prechargep = <0x22>;
+		softreset-on;
+	};
+};

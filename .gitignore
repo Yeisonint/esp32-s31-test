@@ -1,0 +1,6 @@
+.west/
+.venv/
+/zephyr/
+/modules/
+/bootloader/
+/build*/

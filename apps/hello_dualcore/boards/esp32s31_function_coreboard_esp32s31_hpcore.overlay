@@ -1,0 +1,69 @@
+/*
+ * Copyright (c) 2026
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+#include <zephyr/dt-bindings/gpio/gpio.h>
+#include <zephyr/dt-bindings/i2c/i2c.h>
+#include <zephyr/dt-bindings/pinctrl/esp32s31-pinctrl.h>
+
+/ {
+	zephyr,user {
+		tft-bl-gpios = <&gpio1 17 GPIO_ACTIVE_HIGH>;                  /* GPIO49 */
+		tft-res-gpios = <&gpio1 15 GPIO_ACTIVE_LOW>;                  /* GPIO47 */
+		tft-dc-gpios = <&gpio1 16 GPIO_ACTIVE_HIGH>;                  /* GPIO48 */
+		touch-penirq-gpios = <&gpio1 11 (GPIO_PULL_UP | GPIO_ACTIVE_LOW)>; /* GPIO43 */
+	};
+};
+
+/*
+ * Disable default TWAI0 peripheral because GPIO44 (TWAI0_TX) and GPIO45
+ * (TWAI0_RX) are assigned to OLED I2C1 SDA and WeAct TFT SPI CS respectively.
+ */
+&twai0 {
+	status = "disabled";
+};
+
+/* Enable LP UART for LP core console output */
+&lp_uart {
+	status = "okay";
+};
+
+&pinctrl {
+	spi2_display_default: spi2_display_default {
+		group1 {
+			pinmux = <SPIM2_SCLK_GPIO36>,
+				 <SPIM2_MOSI_GPIO35>,
+				 <SPIM2_MISO_GPIO37>;
+		};
+	};
+
+	i2c1_oled_default: i2c1_oled_default {
+		group1 {
+			pinmux = <I2C1_SDA_GPIO44>,
+				 <I2C1_SCL_GPIO42>;
+			bias-pull-up;
+			drive-open-drain;
+			output-high;
+		};
+	};
+};
+
+/* Shared SPI2 bus for WeAct 2.8" TFT (SB1-SB3 soldered) and XPT2046 touch */
+&spi2 {
+	#address-cells = <1>;
+	#size-cells = <0>;
+	pinctrl-0 = <&spi2_display_default>;
+	pinctrl-names = "default";
+	cs-gpios = <&gpio1 13 GPIO_ACTIVE_LOW>, /* GPIO45: TFT CS */
+		   <&gpio1 14 GPIO_ACTIVE_LOW>; /* GPIO46: Touch T_CS */
+	status = "okay";
+};
+
+/* Dedicated I2C1 bus for SSD1306 128x32 OLED */
+&i2c1 {
+	clock-frequency = <I2C_BITRATE_FAST>;
+	pinctrl-0 = <&i2c1_oled_default>;
+	pinctrl-names = "default";
+	status = "okay";
+};
