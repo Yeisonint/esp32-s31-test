@@ -1,0 +1,27 @@
+/* Layout of the single-file documentation (RTD-like look, zero external resources). */
+* { box-sizing: border-box; }
+html, body { margin: 0; padding: 0; font-family: "Lato", "proxima-nova", "Helvetica Neue", Arial, sans-serif; color: #404040; font-size: 16px; background: #fcfcfc; }
+#side { position: fixed; top: 0; left: 0; bottom: 0; width: 300px; background: #343131; color: #d9d9d9; overflow-y: auto; }
+#side .brand { background: #2980b9; padding: 14px 18px 12px 18px; color: #fff; }
+#side .brand b { font-size: 20px; display: block; } #side .brand span { font-size: 13px; opacity: .85; }
+#side input { margin: 12px 14px; width: calc(100% - 28px); padding: 6px 10px; border-radius: 16px; border: 1px solid #2472a4; font-size: 13px; }
+#side nav a { display: block; padding: 8px 18px; color: #d9d9d9; text-decoration: none; font-size: 14px; border-bottom: 1px solid #3c3c3c; cursor: pointer; }
+#side nav a:hover { background: #4e4a4a; } #side nav a.on { background: #fcfcfc; color: #404040; font-weight: 700; } #side nav a.nomatch { opacity: .35; }
+#main { margin-left: 300px; background: #fcfcfc; min-height: 100vh; }
+#bar { background: #fcfcfc; padding: 12px 40px; border-bottom: 1px solid #e1e4e5; font-size: 13px; color: #6b6b6b; }
+.page { display: none; padding: 20px 40px 60px 40px; max-width: 1400px; }
+.page.on { display: block; }
+.page h1 { font-size: 30px; margin: 10px 0 20px 0; color: #404040; border-bottom: 1px solid #e1e4e5; padding-bottom: 8px; }
+.page h2 { font-size: 22px; margin: 30px 0 12px 0; } .page h3 { font-size: 18px; margin: 24px 0 10px 0; } .page h4 { font-size: 15px; margin: 18px 0 8px 0; }
+.page a { color: #2980b9; } .page code { background: #fff; border: 1px solid #e1e4e5; padding: 0 4px; font-size: 12px; font-family: SFMono-Regular, Menlo, Consolas, monospace; }
+.page pre { background: #f8f8f8; border: 1px solid #e1e4e5; padding: 10px 14px; overflow-x: auto; font-size: 12px; }
+.page pre code { border: 0; padding: 0; background: none; }
+.page table:not(.fw-table) { border-collapse: collapse; margin: 0 0 20px 0; font-size: 13px; } .page table:not(.fw-table) th { background: #2980b9; color: #fff; padding: 6px 10px; text-align: left; border: 1px solid #1f6a9a; }
+.page table:not(.fw-table) td { border: 1px solid #e1e4e5; padding: 5px 10px; vertical-align: top; }
+.page blockquote { border-left: 4px solid #ccc; margin: 0 0 16px 0; padding: 4px 14px; color: #555; }
+@media print {
+  #side, #bar { display: none !important; } #main { margin: 0; }
+  .page { display: block !important; page-break-before: always; padding: 0 0 20px 0; max-width: none; }
+  .page:first-of-type { page-break-before: auto; }
+  .fw-scroll { overflow: visible; } table.fw-table { font-size: 9px; }
+}
