@@ -8,7 +8,7 @@ Do not add instructions to `CLAUDE.md` or `GEMINI.md`; add them here or in `.age
 
 ## Project
 ESP32-S31 Zephyr RTOS workspace for the `esp32s31_function_coreboard` (HP core `esp32s31/hpcore` + LP core `esp32s31/lpcore`): MCUboot sysbuild, LVGL dual displays (ILI9341 SPI TFT + SSD1306 I2C OLED), RGMII Ethernet, Wi-Fi, BLE, and SSH Zephyr shell.
-- `apps/`: Zephyr applications (`hello_world`, `hello_dualcore`, `lvgl_eth_demo`, `tft_raw_test`).
+- `apps/`: Zephyr applications (`dualcore_web_demo`, `hello_dualcore`, plus shared `common/` helpers).
 - `hardware/`: board, display pinouts, wiring notes, and reference images.
 - `scripts/`: workspace setup, dual-core build, and flash wrappers.
 - `manifest/west.yml`: west manifest pinpointing the Zephyr module set.
@@ -30,7 +30,7 @@ Claude Code loads the `@` imports below automatically. Other agents: read the fi
 Key points (details in the files above):
 - Write all repository files, code, comments, scripts, and docs in English; reply in the user's chat language.
 - Never commit, push, tag or amend without an explicit request. No AI mentions in commits, PRs or tags.
-- Conventional Commits, scope = app or module, e.g. `fix(lvgl_eth_demo): ...`.
+- Conventional Commits, scope = app or module, e.g. `fix(dualcore_web_demo): ...`.
 - Never commit `.venv/`, `build/`, `graphify-out/`, or secrets/credentials.
 - Never edit `zephyr/`, `modules/`, or `bootloader/` directly.
 

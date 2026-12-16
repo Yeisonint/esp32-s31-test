@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""Generate Sphinx sources (rst/md + static assets + conf.py) and optional standalone HTML."""
+"""Generate Sphinx sources (rst/md + static assets + conf.py), standalone HTML, and optional C embed header."""
 import argparse
+import gzip
 import hashlib
 import json
 import os
@@ -75,62 +76,34 @@ def copy_hw_images(out_src):
 
 def rewrite_md_links(md_text, img_prefix="_static/images/"):
     """Normalize local links/images in embedded Markdown for offline Sphinx/standalone builds."""
-    # Rewrite relative image links to copied _static/images/
     md_text = re.sub(r"!\[([^\]]*)\]\((?:\./)?images/([^)]+)\)", r"![\1](" + img_prefix + r"\2)", md_text)
     md_text = re.sub(r"!\[([^\]]*)\]\((?:\.\./)*hardware/images/([^)]+)\)", r"![\1](" + img_prefix + r"\2)", md_text)
-    # Remove file:// scheme links or turn external http(s) links to plain code/text
     md_text = re.sub(r"\[([^\]]+)\]\(file:///[^)]+\)", r"`\1`", md_text)
+    # Turn local relative .md links inside merged pages into inline code so Sphinx emits no broken cross-file warnings
+    md_text = re.sub(r"\[([^\]]+)\]\(\./[^)]+\.md(?:#[^)]*)?\)", r"`\1`", md_text)
+    md_text = re.sub(r"\[([^\]]+)\]\((?:\.\./)+[^)]+\.md(?:#[^)]*)?\)", r"`\1`", md_text)
     return md_text
 
 
-def build_overview_page(version, apps):
-    west_txt = read(os.path.join(REPO, "manifest", "west.yml"))
-    rev_m = re.search(r"revision:\s*(\S+)", west_txt)
-    west_rev = rev_m.group(1) if rev_m else "unknown"
-
-    cards = [
-        ("Target SoC", "ESP32-S31NRV16 (Dual RISC-V HP @ 300 MHz + LP core, 16 MB Flash, 16 MB PSRAM)"),
-        ("Board Target", "esp32s31_function_coreboard/esp32s31/hpcore & lpcore"),
-        ("Zephyr Manifest", f"manifest/west.yml tracking {west_rev}"),
-        ("Displays", "ILI9341 240x320 SPI TFT (DMA) + SSD1306 128x32 I2C OLED via LVGL v9"),
-        ("Connectivity", "RGMII Gigabit Ethernet (YT8531 PHY), Wi-Fi, Bluetooth LE, DHCPv4, ICMP"),
-        ("Remote Shell", "Zephyr SSH server (port 22, NVS host key) + built-in SPI/I2C/GPIO/Net/Wi-Fi/BT shells"),
-    ]
-    feat_html = '<div class="fw-features">' + "".join(
-        '<div class="fw-feature"><b>%s</b><small>%s</small></div>' % (T(k), T(v)) for k, v in cards
-    ) + "</div>"
-
-    summary_rows = [
-        [cell_code("Version"), T(version)],
-        [cell_code("Applications"), T(", ".join(apps) if apps else "none")],
-        [cell_code("Build script"), cell_code("./scripts/build.sh -c <hp|lp|both> <app>")],
-        [cell_code("Flash script"), cell_code("./scripts/flash.sh -c <hp|lp> -p /dev/ttyACM0 -r <app>")],
-        [cell_code("Docs command"), cell_code(".agents/skills/fw-docs/scripts/fw_docs.sh --standalone --clean")],
-    ]
-    return {
-        "id": "overview",
-        "title": "System Overview",
-        "blocks": [
-            ("html", feat_html),
-            ("h", 2, "Workspace Summary"),
-            ("html", tbl(["Item", "Value"], summary_rows)),
-        ],
-    }
+def build_readme_page():
+    """Render root README.md once as the primary workspace guide (setup, build, flash, zperf/iperf3)."""
+    md = read(os.path.join(REPO, "README.md"), "# Project Guide\n")
+    return {"id": "readme", "title": "Project Guide", "md": rewrite_md_links(md)}
 
 
 def build_hardware_page():
+    """Render hardware wiring summary and board/display sheets once without duplication."""
     hw_files = [
-        ("Overview", "hardware/README.md"),
-        ("CoreBoard", "hardware/esp32-s31-function-coreboard-1.md"),
-        ("2.8-inch TFT LCD", "hardware/weact-tft-lcd-module.md"),
-        ("128x32 I2C OLED", "hardware/ssd1306-oled-128x32.md"),
+        "hardware/README.md",
+        "hardware/esp32-s31-function-coreboard-1.md",
+        "hardware/weact-tft-lcd-module.md",
+        "hardware/ssd1306-oled-128x32.md",
     ]
     chunks = ["# Hardware Reference\n"]
-    for label, rel in hw_files:
+    for rel in hw_files:
         txt = read(os.path.join(REPO, rel))
         if not txt:
             continue
-        # Demote H1 in embedded docs to H2 so the page keeps a single H1
         txt = re.sub(r"^# (.+)$", r"## \1", txt, flags=re.M)
         chunks.append(rewrite_md_links(txt))
     return {"id": "hardware", "title": "Hardware Reference", "md": "\n\n---\n\n".join(chunks)}
@@ -141,7 +114,6 @@ def parse_memory_from_map(map_path):
     txt = read(map_path)
     if not txt:
         return []
-    # Check if linker Memory Configuration table is present
     m = re.search(r"Memory Configuration\s+Name\s+Origin\s+Length\s+Attributes\s+(.*?)\n\n", txt, re.S)
     regions = {}
     if m:
@@ -158,7 +130,6 @@ def parse_memory_from_map(map_path):
         if size > 0 and not name.startswith((".debug", ".comment", ".riscv", ".symtab", ".strtab", ".shstrtab")):
             sec_totals[name] = (addr, size)
 
-    # Summarize main ESP32-S31 buckets
     sram_used = sum(sz for nm, (addr, sz) in sec_totals.items()
                     if 0x2F000000 <= addr < 0x2F100000 and nm != ".last_ram_section")
     ext_used = sum(sz for nm, (addr, sz) in sec_totals.items() if 0x48000000 <= addr < 0x50000000)
@@ -187,7 +158,6 @@ def collect_artifacts_for_app(app):
         cdir = os.path.join(base, core)
         if not os.path.isdir(cdir):
             continue
-        # Discover domain subdirs (sysbuild) or single-domain zephyr/
         candidates = []
         if os.path.isdir(os.path.join(cdir, "zephyr")):
             candidates.append((core, cdir))
@@ -224,24 +194,28 @@ def collect_artifacts_for_app(app):
 
 
 def build_apps_page(apps):
+    """Render applications matrix, per-app README guides, memory usage, and artifacts once."""
     app_rows, art_rows, mem_rows = [], [], []
+    app_guides = []
     for app in apps:
         adir = os.path.join(REPO, "apps", app)
         prj = read(os.path.join(adir, "prj.conf"))
         enabled = []
         for flag, tag in [
             ("CONFIG_LVGL=y", "LVGL"),
-            ("CONFIG_NETWORKING=y", "Networking"),
+            ("CONFIG_INPUT_XPT2046=y", "Touch"),
+            ("CONFIG_NETWORKING=y", "Ethernet/Net"),
             ("CONFIG_WIFI=y", "Wi-Fi"),
             ("CONFIG_BT=y", "BLE"),
             ("CONFIG_SSH_SERVER=y", "SSH"),
             ("CONFIG_SHELL=y", "Shell"),
+            ("CONFIG_MBOX=y", "MBOX IPC"),
             ("CONFIG_SOC_FAMILY_ESPRESSIF_SPIRAM=y", "PSRAM"),
             ("CONFIG_DMA=y", "DMA"),
         ]:
             if flag in prj:
                 enabled.append(tag)
-        has_lp = "yes" if os.path.isdir(os.path.join(adir, "remote")) else "hpcore only"
+        has_lp = "HP + LP (sysbuild)" if os.path.isdir(os.path.join(adir, "remote")) else "hpcore / single"
         overlays = []
         bdir = os.path.join(adir, "boards")
         if os.path.isdir(bdir):
@@ -255,6 +229,12 @@ def build_apps_page(apps):
         ar, mr = collect_artifacts_for_app(app)
         art_rows.extend(ar)
         mem_rows.extend(mr)
+
+        rm = read(os.path.join(adir, "README.md"))
+        if rm:
+            rm_html = sr.md_to_html(rewrite_md_links(re.sub(r"^# .+$", "", rm, count=1, flags=re.M)))
+            app_guides.append(("h", 3, f"apps/{app}"))
+            app_guides.append(("html", rm_html))
 
     blocks = [
         ("h", 2, "Applications Matrix"),
@@ -270,24 +250,31 @@ def build_apps_page(apps):
         blocks.append(("html", tbl(["App", "Domain", "Artifact", "Size", "SHA-256"], art_rows, numeric_cols=(3,))))
     else:
         blocks.append(("note", "No built ELF/BIN artifacts found under <code>build/&lt;app&gt;/</code>."))
+    if app_guides:
+        blocks.append(("h", 2, "Application Notes"))
+        blocks.extend(app_guides)
     return {"id": "apps", "title": "Applications & Memory", "blocks": blocks}
 
 
-def build_api_page(apps):
+def build_api_page(apps, work_dir):
+    """Extract documented C/H functions via Doxygen XML and render searchable API cards."""
     src_files = []
     for app in apps:
-        src_dir = os.path.join(REPO, "apps", app)
-        for dp, _, fn in os.walk(src_dir):
+        app_dir = os.path.join(REPO, "apps", app)
+        for dp, _, fn in os.walk(app_dir):
             if any(skip in dp for skip in ("/build", "/graphify-out")):
                 continue
             for f in fn:
                 if f.endswith((".c", ".h", ".cpp", ".hpp")):
                     src_files.append(os.path.relpath(os.path.join(dp, f), REPO))
-    items = api_extract.extract_files(REPO, src_files)
+    items = api_extract.extract_files(REPO, src_files, work_dir=work_dir)
 
-    cards_html = ['<input class="fw-filter" type="search" data-scope="api-cards" data-count="api-count" placeholder="Filter documented functions (name, file, @brief)...">'
-                  '<div class="fw-count"><span>%d documented function(s)</span><span id="api-count"></span></div>'
-                  '<div id="api-cards">' % len(items)]
+    cards_html = [
+        '<input class="fw-filter" type="search" data-scope="api-cards" data-count="api-count" '
+        'placeholder="Filter Doxygen API functions (name, file, @brief)...">'
+        '<div class="fw-count"><span>%d documented function(s)</span><span id="api-count"></span></div>'
+        '<div id="api-cards">' % len(items)
+    ]
     cur_file = None
     for it in items:
         if it["repo_file"] != cur_file:
@@ -295,36 +282,61 @@ def build_api_page(apps):
             cards_html.append("<h3>%s</h3>" % T(cur_file))
         cards_html.append(fn_card(it))
     if not items:
-        cards_html.append('<div class="fw-note">No Doxygen-commented functions (<code>/** ... */</code>, <code>///</code>) found in the selected application sources yet.</div>')
+        cards_html.append(
+            '<div class="fw-note">No Doxygen-commented functions (<code>/** ... */</code>, '
+            '<code>///</code>) found in the selected application sources yet.</div>'
+        )
     cards_html.append("</div>")
     return {
         "id": "api",
-        "title": "API Reference",
+        "title": "API Reference (Doxygen)",
         "blocks": [("html", "".join(cards_html))],
         "fn_count": len(items),
     }
 
 
-def build_guides_page(apps):
-    chunks = ["# Project Guides\n"]
-    root_readme = read(os.path.join(REPO, "README.md"))
-    if root_readme:
-        txt = re.sub(r"^# (.+)$", r"## \1", root_readme, flags=re.M)
-        chunks.append(rewrite_md_links(txt))
-    for app in apps:
-        rm = read(os.path.join(REPO, "apps", app, "README.md"))
-        if rm:
-            txt = re.sub(r"^# (.+)$", r"## \1", rm, flags=re.M)
-            chunks.append(rewrite_md_links(txt))
-    return {"id": "guides", "title": "Project Guides", "md": "\n\n---\n\n".join(chunks)}
+def write_embed_header(header_path, gz_bytes, version):
+    """Write a compact C header containing the gzipped standalone HTML documentation."""
+    os.makedirs(os.path.dirname(os.path.abspath(header_path)), exist_ok=True)
+    lines = [
+        "/* Auto-generated by fw-docs (gen_docs.py) -- do not edit manually. */",
+        "#ifndef FW_DOCS_BUNDLE_H_",
+        "#define FW_DOCS_BUNDLE_H_",
+        "",
+        "#include <stddef.h>",
+        "#include <stdint.h>",
+        "",
+        f"/* Version: {version} | Gzipped bytes: {len(gz_bytes)} */",
+        "static const uint8_t embedded_docs_html_gz[] = {",
+    ]
+    for i in range(0, len(gz_bytes), 12):
+        chunk = ", ".join(f"0x{b:02x}" for b in gz_bytes[i:i + 12])
+        lines.append(f"\t{chunk},")
+    lines.extend([
+        "};",
+        "",
+        f"static const size_t embedded_docs_html_gz_len = {len(gz_bytes)}U;",
+        "",
+        "#endif /* FW_DOCS_BUNDLE_H_ */",
+        "",
+    ])
+    content = "\n".join(lines)
+    try:
+        if open(header_path, encoding="utf-8").read() == content:
+            return
+    except OSError:
+        pass
+    with open(header_path, "w", encoding="utf-8") as fh:
+        fh.write(content)
 
 
 def main():
-    ap = argparse.ArgumentParser(description="Generate ESP32-S31 Zephyr Sphinx documentation.")
+    ap = argparse.ArgumentParser(description="Generate ESP32-S31 Zephyr Sphinx & Doxygen documentation.")
     ap.add_argument("--out", required=True, help="Output root (sources go to <out>/src)")
     ap.add_argument("--version", default="", help="Override version label")
     ap.add_argument("--app", action="append", default=[], help="Filter app name (repeatable)")
     ap.add_argument("--standalone", action="store_true", help="Write standalone single-file HTML")
+    ap.add_argument("--embed-header", default="", help="Write gzipped compact HTML as a C header")
     a = ap.parse_args()
 
     out_dir = os.path.abspath(a.out)
@@ -334,13 +346,12 @@ def main():
     apps = discover_apps(a.app)
 
     copy_hw_images(out_src)
-    api_pg = build_api_page(apps)
+    api_pg = build_api_page(apps, work_dir=out_dir)
     pages = [
-        build_overview_page(version, apps),
+        build_readme_page(),
         build_hardware_page(),
         build_apps_page(apps),
         api_pg,
-        build_guides_page(apps),
     ]
 
     n_written = sr.write_sphinx(out_src, pages, version, SKILL_DIR)
@@ -358,6 +369,14 @@ def main():
             fh.write(html_doc)
         standalone_bytes = os.path.getsize(standalone_path)
 
+    embed_bytes = 0
+    if a.embed_header:
+        # Omit large PNG payloads for flash-embedded web serving
+        compact_html = sr.standalone_html(pages, version, SKILL_DIR, image_dir=None)
+        gz = gzip.compress(compact_html.encode("utf-8"), compresslevel=9)
+        write_embed_header(os.path.abspath(a.embed_header), gz, version)
+        embed_bytes = len(gz)
+
     stats = {
         "version": version,
         "apps": apps,
@@ -365,11 +384,13 @@ def main():
         "functions": api_pg.get("fn_count", 0),
         "standalone_path": standalone_path,
         "standalone_bytes": standalone_bytes,
+        "embed_header": os.path.abspath(a.embed_header) if a.embed_header else "",
+        "embed_bytes": embed_bytes,
     }
     os.makedirs(out_src, exist_ok=True)
     with open(os.path.join(out_src, "stats.json"), "w", encoding="utf-8") as fh:
         json.dump(stats, fh, indent=2)
-    print(f"gen_docs: version={version} apps={len(apps)} functions={stats['functions']}", file=sys.stderr)
+    print(f"gen_docs: version={version} apps={len(apps)} functions={stats['functions']} embed={embed_bytes}", file=sys.stderr)
 
 
 if __name__ == "__main__":

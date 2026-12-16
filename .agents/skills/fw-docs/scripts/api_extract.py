@@ -1,4 +1,4 @@
-"""Documented-function extraction for the API reference page.
+"""Documented-function extraction using Doxygen XML (with pure-Python fallback).
 
 Only C/C++ functions with a Doxygen-style documentation comment immediately above
 the declaration or definition are extracted: ``/** ... */``, ``/*! ... */``,
@@ -6,11 +6,202 @@ the declaration or definition are extracted: ``/** ... */``, ``/*! ... */``,
 """
 import os
 import re
+import shutil
+import subprocess
+import tempfile
+import xml.etree.ElementTree as ET
 
 _TAG = re.compile(r"^\s*[@\\](\w+)(?:\[[\w, ]*\])?\s*(.*)$")
 _C_CONTROL = {"if", "for", "while", "switch", "return", "sizeof", "typeof", "defined", "else"}
 
 
+def _xml_text(elem):
+    """Extract clean normalized plain text from a Doxygen XML element."""
+    if elem is None:
+        return ""
+    parts = []
+    for txt in elem.itertext():
+        parts.append(txt)
+    return " ".join("".join(parts).split())
+
+
+def _parse_doxygen_xml_dir(repo, xml_dir):
+    """Parse Doxygen XML files in ``xml_dir`` into sorted function card records."""
+    items = []
+    seen = {}
+    if not os.path.isdir(xml_dir):
+        return items
+
+    for fn in sorted(os.listdir(xml_dir)):
+        if not fn.endswith(".xml") or fn == "index.xml":
+            continue
+        path = os.path.join(xml_dir, fn)
+        try:
+            root = ET.parse(path).getroot()
+        except ET.ParseError:
+            continue
+
+        for m in root.findall(".//memberdef[@kind='function']"):
+            brief = _xml_text(m.find("briefdescription"))
+            detail_el = m.find("detaileddescription")
+
+            params = []
+            returns = []
+            retvals = []
+            notes = []
+            detail_paras = []
+
+            if detail_el is not None:
+                for para in detail_el.findall("para"):
+                    # Direct parameterlist / simplesect children inside <para>
+                    for plist in para.findall("parameterlist"):
+                        kind = plist.attrib.get("kind", "")
+                        if kind == "param":
+                            for item in plist.findall("parameteritem"):
+                                names = [_xml_text(n) for n in item.findall(".//parametername")]
+                                desc = _xml_text(item.find("parameterdescription"))
+                                for nm in names:
+                                    params.append((nm, desc))
+                        elif kind == "retval":
+                            for item in plist.findall("parameteritem"):
+                                names = [_xml_text(n) for n in item.findall(".//parametername")]
+                                desc = _xml_text(item.find("parameterdescription"))
+                                for nm in names:
+                                    retvals.append((nm, desc))
+
+                    for ssec in para.findall("simplesect"):
+                        sk = ssec.attrib.get("kind", "")
+                        stxt = _xml_text(ssec)
+                        if sk == "return":
+                            if stxt:
+                                returns.append(stxt)
+                        elif sk in ("note", "warning", "attention", "remark"):
+                            if stxt:
+                                notes.append(stxt)
+
+                    # Free paragraph text outside parameterlist/simplesect
+                    cloned = []
+                    if para.text and para.text.strip():
+                        cloned.append(para.text.strip())
+                    for child in para:
+                        if child.tag not in ("parameterlist", "simplesect"):
+                            ct = _xml_text(child)
+                            if ct:
+                                cloned.append(ct)
+                        if child.tail and child.tail.strip():
+                            cloned.append(child.tail.strip())
+                    joined = " ".join(cloned).strip()
+                    if joined:
+                        detail_paras.append(joined)
+
+            # Skip undocumented members even if EXTRACT_STATIC pulled something
+            if not (brief or detail_paras or params or returns or retvals or notes):
+                continue
+
+            name = _xml_text(m.find("name"))
+            rtype = _xml_text(m.find("type"))
+            args = _xml_text(m.find("argsstring")) or "()"
+            sig = " ".join(f"{rtype} {name}{args}".split())
+
+            loc = m.find("location")
+            if loc is None:
+                continue
+            decl_file = loc.attrib.get("file", "")
+            decl_line = int(loc.attrib.get("line", "0") or 0)
+            body_file = loc.attrib.get("bodyfile", "")
+            body_start = int(loc.attrib.get("bodystart", "0") or 0)
+
+            rel_decl = os.path.relpath(decl_file, repo) if decl_file.startswith(repo) else decl_file
+            rel_body = os.path.relpath(body_file, repo) if body_file.startswith(repo) else body_file
+            defined_in = ""
+            if rel_body and body_start and (rel_body != rel_decl or body_start != decl_line):
+                defined_in = f"{rel_body}:{body_start}"
+
+            key = (name, sig)
+            rec = {
+                "name": name,
+                "sig": sig,
+                "repo_file": rel_decl,
+                "line": decl_line,
+                "is_header": rel_decl.endswith((".h", ".hpp")),
+                "defined_in": defined_in,
+                "brief": brief,
+                "details": "\n\n".join(detail_paras),
+                "params": params,
+                "returns": returns,
+                "retvals": retvals,
+                "notes": notes,
+            }
+            if key not in seen:
+                seen[key] = len(items)
+                items.append(rec)
+            else:
+                prev = items[seen[key]]
+                if not prev["is_header"] and rec["is_header"]:
+                    if not rec["defined_in"] and prev["repo_file"]:
+                        rec["defined_in"] = f"{prev['repo_file']}:{prev['line']}"
+                    items[seen[key]] = rec
+                elif not prev["defined_in"] and rec["defined_in"]:
+                    prev["defined_in"] = rec["defined_in"]
+
+    return sorted(items, key=lambda x: (x["repo_file"], x["line"], x["name"]))
+
+
+def extract_with_doxygen(repo, files, work_dir=None):
+    """Extract documented C/C++ functions by invoking Doxygen XML output."""
+    doxygen_bin = shutil.which("doxygen")
+    if not doxygen_bin or not files:
+        return None
+
+    abs_inputs = [os.path.join(repo, rel) for rel in sorted(files) if os.path.isfile(os.path.join(repo, rel))]
+    if not abs_inputs:
+        return []
+
+    tmp_dir = None
+    try:
+        if work_dir:
+            dox_root = os.path.join(work_dir, "doxygen")
+            os.makedirs(dox_root, exist_ok=True)
+        else:
+            tmp_dir = tempfile.mkdtemp(prefix="fw-docs-doxygen-")
+            dox_root = tmp_dir
+        xml_dir = os.path.join(dox_root, "xml")
+        if os.path.isdir(xml_dir):
+            shutil.rmtree(xml_dir)
+
+        doxyfile = os.path.join(dox_root, "Doxyfile")
+        quoted_inputs = " \\\n  ".join('"%s"' % p for p in abs_inputs)
+        cfg = f"""PROJECT_NAME           = "ESP32-S31 Zephyr Firmware"
+OUTPUT_DIRECTORY       = "{dox_root}"
+INPUT                  = {quoted_inputs}
+EXTRACT_ALL            = NO
+EXTRACT_PRIVATE        = NO
+EXTRACT_STATIC         = YES
+HIDE_UNDOC_MEMBERS     = YES
+GENERATE_HTML          = NO
+GENERATE_LATEX         = NO
+GENERATE_XML           = YES
+XML_OUTPUT             = xml
+ENABLE_PREPROCESSING   = YES
+MACRO_EXPANSION        = NO
+QUIET                  = YES
+WARNINGS               = NO
+WARN_IF_UNDOCUMENTED   = NO
+WARN_IF_DOC_ERROR      = NO
+"""
+        with open(doxyfile, "w", encoding="utf-8") as fh:
+            fh.write(cfg)
+
+        subprocess.run([doxygen_bin, doxyfile], check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        return _parse_doxygen_xml_dir(repo, xml_dir)
+    except Exception:
+        return None
+    finally:
+        if tmp_dir:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+# --------------------------------------------------------------------------- fallback regex parser
 def doc_comment_before(text, offset):
     """Return Doxygen comment immediately before ``offset`` in ``text``, or None."""
     i = offset
@@ -130,8 +321,12 @@ def _strip_comments(sig):
     return " ".join(sig.split())
 
 
-def extract_files(repo, files):
+def extract_files(repo, files, work_dir=None):
     """Return sorted list of documented function dicts across ``files`` (repo-relative paths)."""
+    dox = extract_with_doxygen(repo, files, work_dir=work_dir)
+    if dox is not None:
+        return dox
+
     fn_re = re.compile(
         r"(?:^|\n)[ \t]*"
         r"((?:(?:static|inline|extern|const|volatile|ALWAYS_INLINE|IRAM_ATTR|__attribute__\s*\(\([^)]*\)\))\s+)*"
@@ -155,7 +350,7 @@ def extract_files(repo, files):
             doc = doc_comment_before(text, sig_start)
             if not doc:
                 continue
-            raw_doc, doc_off = doc
+            raw_doc, _ = doc
             parsed = parse_doc(raw_doc)
             sig = _strip_comments(m.group(1))
             is_def = m.group(4) == "{"
@@ -173,8 +368,7 @@ def extract_files(repo, files):
             if prev is None:
                 seen[name] = len(items)
                 items.append(rec)
-            elif prev is not None and not is_def and items[prev]["defined_in"] == "":
-                # Header declaration overrides plain definition comment
+            elif not is_def and items[prev]["defined_in"] == "":
                 rec["defined_in"] = "%s:%d" % (items[prev]["repo_file"], items[prev]["line"])
                 items[prev] = rec
             elif is_def and items[prev]["is_header"] and not items[prev]["defined_in"]:

@@ -11,12 +11,12 @@ Wraps `./scripts/flash.sh` cleanly and logs verbose `esptool`/`west flash` outpu
 
 ## Run
 ```bash
-.agents/skills/fw-flash/scripts/fw_flash.sh --app lvgl_eth_demo --core hp --port /dev/ttyACM0 --reset
+.agents/skills/fw-flash/scripts/fw_flash.sh --app dualcore_web_demo --core hp --port /dev/ttyACM0 --reset
 ```
 
 | Option | Meaning |
 |---|---|
-| `-a, --app <name\|path>` | Built app name under `apps/` (default `hello_world`) |
+| `-a, --app <name\|path>` | Built app name under `apps/` (default `dualcore_web_demo`) |
 | `-c, --core <hp\|lp>` | Core to flash (`hp` or `lp`; default `hp`) |
 | `-p, --port <dev>` | Serial device (e.g. `/dev/ttyACM0`, `/dev/ttyUSB0`) |
 | `-r, --reset` | Use `--reset-type watchdog-reset` (recommended on `USB-DBG`) |

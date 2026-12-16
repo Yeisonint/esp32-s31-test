@@ -8,7 +8,7 @@
   - Keep changes clean in the working tree so they are ready to inspect or stage.
   - Commit messages must not reference AI in any way: no `Co-Authored-By`, no "Generated with ...",
     and no AI/assistant mentions in subject, body, or trailers. Same for PRs and tags.
-  - Format: Conventional Commits, scope = app or area, e.g. `fix(lvgl_eth_demo): ...`, `docs(fw-docs): ...`.
+  - Format: Conventional Commits, scope = app or area, e.g. `fix(dualcore_web_demo): ...`, `docs(fw-docs): ...`.
     Imperative subject <= 72 chars. Optional short bullets in body only if needed.
 - Never commit secrets, `.venv/`, `build/`, `graphify-out/`, `.elf`/`.bin`/`.map`, or large generated sites.
 - Docs: update the relevant `README.md`, `hardware/` guide, or regenerate `/fw-docs` when interfaces,

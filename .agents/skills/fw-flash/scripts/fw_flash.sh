@@ -11,7 +11,7 @@ LOG="$HOME/.cache/build-logs/fw-flash.log"
 mkdir -p "${LOG%/*}"
 : > "$LOG"
 
-APP="hello_world"
+APP="dualcore_web_demo"
 CORE="hp"
 PORT=""
 RESET=0

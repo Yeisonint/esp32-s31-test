@@ -12,7 +12,7 @@ Usage: $(basename "$0") [options] [app] [-- <extra_west_flash_args>]
 Flash an existing ESP32-S31 build and optionally open the serial monitor.
 
 Arguments:
-  [app]                     App name under apps/ or path (default: hello_world).
+  [app]                     App name under apps/ or path (default: dualcore_web_demo).
 
 Options:
   -c, --core <hp|lp>        Core to flash/monitor (hp/hpcore or lp/lpcore).
@@ -25,9 +25,9 @@ Options:
   -h, --help                Show this help message.
 
 Examples:
-  $(basename "$0") hello_world -m
-  $(basename "$0") -c hp -p /dev/ttyACM0 -r hello_world -m
-  $(basename "$0") --monitor-only hello_world
+  $(basename "$0") dualcore_web_demo -m
+  $(basename "$0") -c hp -p /dev/ttyACM0 -r dualcore_web_demo -m
+  $(basename "$0") --monitor-only dualcore_web_demo
 EOF
 }
 
@@ -37,7 +37,7 @@ PORT=""
 WATCHDOG_RESET=0
 RUN_MONITOR=0
 MONITOR_ONLY=0
-APP_ARG="hello_world"
+APP_ARG="dualcore_web_demo"
 APP_SET=0
 EXTRA_ARGS=()
 

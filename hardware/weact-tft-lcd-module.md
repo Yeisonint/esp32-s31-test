@@ -106,7 +106,7 @@ Verified bindings in `zephyr/dts/bindings/`:
 
 With jumper-wire wiring, the ESP32-S31 default (strongest) pad drive on `SCLK` (`GPIO36`) makes the clock edges ring. The ILI9341 counts the extra edges and its serial interface locks up for 1–2 s after any long burst, even while its `CS` is high. Short command sequences still pass, so the panel powers on but pixel data never lands: the screen shows uninitialised GRAM (white/grey stripes) or stays white. The XPT2046 on the same bus tolerates the ringing, so touch keeps working.
 
-Bench results with `apps/tft_raw_test` (full-screen `RAMWR`, then `RDDPM 0x0A`):
+Bench measurements (full-screen `RAMWR`, then `RDDPM 0x0A`):
 
 | Pad drive | Result |
 | :--- | :--- |
@@ -115,4 +115,10 @@ Bench results with `apps/tft_raw_test` (full-screen `RAMWR`, then `RDDPM 0x0A`):
 | Only `SCLK` at `_0` | OK |
 | All TFT pads at `_1` or `_0` | OK |
 
-Fix used in `apps/lvgl_eth_demo`: `SCLK` at `GPIO_DRIVE_CAP_0` and `MOSI`/`CS`/`RES`/`DC` at `GPIO_DRIVE_CAP_1`, set with `gpio_ll_set_drive_capability()`. The Espressif pinctrl binding has no `drive-strength` property, and the Zephyr GPIO driver resets drive strength to the maximum on every `gpio_pin_configure()`. The fix therefore runs from a `SYS_INIT` hook between `CONFIG_SPI_INIT_PRIORITY` and `CONFIG_MIPI_DBI_INIT_PRIORITY`, and again in `main()` after the MIPI DBI driver has configured `RES`/`DC`.
+Fix: shared module [`apps/common/weact_tft/weact_tft_pads.c`](../apps/common/weact_tft/weact_tft_pads.c) sets `SCLK` to `GPIO_DRIVE_CAP_0` and `MOSI`/`CS`/`T_CS`/`RES`/`DC` to `GPIO_DRIVE_CAP_1` with `gpio_ll_set_drive_capability()`. The Espressif pinctrl binding has no `drive-strength` property, and the Zephyr GPIO driver resets drive strength to the maximum on every `gpio_pin_configure()`. The module therefore runs from a `SYS_INIT` hook at `POST_KERNEL` priority `82`: after SPI2 (`50`) and MIPI DBI (`80`) have configured every pad, and before the ILI9341 display init (`85`). `BUILD_ASSERT`s guard that ordering.
+
+**Every app that drives this TFT must link it:**
+
+```cmake
+target_sources(app PRIVATE ../common/weact_tft/weact_tft_pads.c)
+```

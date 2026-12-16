@@ -26,7 +26,7 @@ A skill is a folder `.agents/skills/<name>/` with a `SKILL.md` (instructions) an
 |---|---|---|---|
 | fw-build | Build an app in `apps/` for HP, LP, or both cores via `scripts/build.sh` | small | no |
 | fw-flash | Flash a built ESP32-S31 image via `scripts/flash.sh` and monitor UART | small | flash on request |
-| fw-docs | Offline Sphinx RTD site + single-file standalone HTML (`build/docs/html`) | small | no |
+| fw-docs | Offline Sphinx RTD site + Doxygen API + single-file HTML / C embed header (`build/docs/html`) | small | no |
 | fw-embedded | Knowledge: ESP32-S31 RISC-V HP/LP cores, D-cache, AXI GDMA, PSRAM, GPIOs, USB-Serial/JTAG | medium | no |
 | fw-zephyr | Knowledge: Zephyr DTS overlays, Kconfig, Sysbuild, LVGL v9, net_mgmt, built-in shells | medium | no |
 | fw-linker | Knowledge: ESP32-S31 memory regions, `.map` analysis, PSRAM `.bss` relocation | medium | no |
@@ -48,14 +48,14 @@ Script paths (relative to repo root): `.agents/skills/<skill>/scripts/` with `fw
 
 ### fw-build
 ```bash
-.agents/skills/fw-build/scripts/fw_build.sh --app lvgl_eth_demo --core hp
+.agents/skills/fw-build/scripts/fw_build.sh --app dualcore_web_demo --core hp
 .agents/skills/fw-build/scripts/fw_build.sh --app hello_dualcore --core both --pristine
 ```
 Options: `-a|--app <name|path>`, `-c|--core <hp|lp|both>`, `-p|--pristine`, `-d|--build-dir <dir>`, `-S|--snippet <name>`, `--no-sysbuild`, `--sysbuild`, `-h|--help`. Log: `~/.cache/build-logs/fw-build.log`.
 
 ### fw-flash
 ```bash
-.agents/skills/fw-flash/scripts/fw_flash.sh --app lvgl_eth_demo --core hp --port /dev/ttyACM0 --reset
+.agents/skills/fw-flash/scripts/fw_flash.sh --app dualcore_web_demo --core hp --port /dev/ttyACM0 --reset
 ```
 Only run hardware writes when explicitly requested by the user. Options: `-a|--app <name|path>`, `-c|--core <hp|lp>`, `-p|--port <dev>`, `-r|--reset`, `-m|--monitor`, `--monitor-only`, `-d|--build-dir <dir>`, `-h|--help`. Log: `~/.cache/build-logs/fw-flash.log`.
 

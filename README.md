@@ -15,10 +15,9 @@ esp32-s31-test/
 ├── manifest/
 │   └── west.yml        # West manifest with minimal ESP32-S31 allowlist
 ├── apps/
-│   ├── hello_world/    # Single-core sample compatible with hpcore and lpcore
-│   ├── hello_dualcore/ # Dual-core sysbuild sample (HP + LP) with display overlay
-│   ├── lvgl_eth_demo/  # LVGL on both displays (ILI9341 + SSD1306) + RGMII Ethernet ping
-│   └── tft_raw_test/   # Raw SPI/GPIO WeAct TFT diagnostics (IDs, touch, pads, fills)
+│   ├── common/            # Shared peripheral helpers (WeAct TFT pad drive-strength fix)
+│   ├── dualcore_web_demo/ # Dual-core LVGL + XPT2046 touch + web portal, docs & zperf iperf3
+│   └── hello_dualcore/    # Dual-core sysbuild starter (HP + LP) with display overlay
 ├── hardware/           # Board/display docs, full pinouts, and reference images
 ├── scripts/
 │   ├── setup.sh        # Initializes .venv, .west, modules, blobs, and Python deps
@@ -85,7 +84,7 @@ pip install \
 ## Building with `scripts/build.sh`
 
 `scripts/build.sh` automatically uses `.venv` and unsets `ZEPHYR_BASE` to prevent conflicts with other workspaces. It accepts:
-- A **folder name under `apps/`** (e.g., `hello_world`).
+- A **folder name under `apps/`** (e.g., `dualcore_web_demo`).
 - A **relative path** to a Zephyr application.
 - An **absolute path** (e.g., `/home/user/projects/my_app`).
 
@@ -93,31 +92,31 @@ pip install \
 
 ```bash
 # Build for BOTH cores independently (default: hpcore with --sysbuild + lpcore)
-./scripts/build.sh hello_world
+./scripts/build.sh hello_dualcore
 
 # Build dual-core sysbuild app (MCUboot + HP core + LP core together)
-./scripts/build.sh -c hp hello_dualcore
+./scripts/build.sh -c hp dualcore_web_demo
 
 # Build only HP core (with MCUboot via --sysbuild)
-./scripts/build.sh -c hp hello_world
+./scripts/build.sh -c hp dualcore_web_demo
 
-# Build only LP core
-./scripts/build.sh -c lp hello_world
+# Build only LP core standalone
+./scripts/build.sh -c lp hello_dualcore
 
 # Build HP core without MCUboot (Simple Boot)
-./scripts/build.sh -c hp --no-sysbuild hello_world
+./scripts/build.sh -c hp --no-sysbuild hello_dualcore
 
 # Pristine (clean) build
-./scripts/build.sh -p hello_world
+./scripts/build.sh -p -c hp dualcore_web_demo
 
 # Apply flash/PSRAM snippets (e.g., 16 MB flash)
-./scripts/build.sh -c hp -S espressif-flash-16M hello_world
+./scripts/build.sh -c hp -S espressif-flash-16M dualcore_web_demo
 
 # Build an external application by absolute path
 ./scripts/build.sh /absolute/path/to/my_app
 
 # Forward extra CMake/west arguments after '--'
-./scripts/build.sh -c hp hello_world -- -DCONFIG_LOG=y
+./scripts/build.sh -c hp dualcore_web_demo -- -DCONFIG_LOG=y
 ```
 
 ### Build Outputs
@@ -137,11 +136,11 @@ By default, artifacts are placed under `build/<app_name>/<core>/`:
 ```bash
 source .venv/bin/activate
 
-# HP core (sysbuild + MCUboot)
-west build -b esp32s31_function_coreboard/esp32s31/hpcore apps/hello_world -d build/hello_world/hpcore --sysbuild
+# HP core (sysbuild + MCUboot, builds HP + LP images)
+west build -b esp32s31_function_coreboard/esp32s31/hpcore apps/dualcore_web_demo -d build/dualcore_web_demo/hpcore --sysbuild
 
-# LP core
-west build -b esp32s31_function_coreboard/esp32s31/lpcore apps/hello_world -d build/hello_world/lpcore
+# LP core standalone
+west build -b esp32s31_function_coreboard/esp32s31/lpcore apps/hello_dualcore/remote -d build/hello_dualcore/lpcore
 ```
 
 ---
@@ -149,14 +148,14 @@ west build -b esp32s31_function_coreboard/esp32s31/lpcore apps/hello_world -d bu
 ## Flashing and Serial Monitor (`scripts/flash.sh`)
 
 ```bash
-# Flash hello_world (hpcore by default) and open the serial monitor
-./scripts/flash.sh hello_world -m
+# Flash dualcore_web_demo (hpcore sysbuild by default) and open the serial monitor
+./scripts/flash.sh dualcore_web_demo -m
 
 # Specify serial port and use watchdog-reset (useful over USB Serial/JTAG)
-./scripts/flash.sh -c hp -p /dev/ttyACM0 -r hello_world -m
+./scripts/flash.sh -c hp -p /dev/ttyACM0 -r dualcore_web_demo -m
 
 # Open serial monitor only for an existing build (Ctrl+] to exit)
-./scripts/flash.sh --monitor-only hello_world
+./scripts/flash.sh --monitor-only dualcore_web_demo
 ```
 
 ### Manual `west` Equivalents
@@ -165,17 +164,105 @@ west build -b esp32s31_function_coreboard/esp32s31/lpcore apps/hello_world -d bu
 source .venv/bin/activate
 
 # Flash
-west flash -d build/hello_world/hpcore --reset-type watchdog-reset
+west flash -d build/dualcore_web_demo/hpcore --reset-type watchdog-reset
 
 # Open monitor (must be invoked from the build directory)
-(cd build/hello_world/hpcore && west espressif monitor)
+(cd build/dualcore_web_demo/hpcore && west espressif monitor)
+```
+
+---
+
+## Gigabit Ethernet Throughput Test (`zperf` + `iperf3`)
+
+Measure RGMII Gigabit Ethernet (`eth@20350000`, Motorcomm YT8531 PHY) TCP and UDP throughput using Zephyr's `zperf` subsystem with `iperf3` protocol compatibility (`CONFIG_NET_ZPERF_IPERF3=y`, TCP/UDP port `5201`).
+
+### 1. Built-in `dualcore_web_demo` Server (Auto-Started) or Standalone `zperf`
+
+`apps/dualcore_web_demo/` already enables `CONFIG_NET_ZPERF=y`, `CONFIG_NET_ZPERF_IPERF3=y`, and `CONFIG_NET_ZPERF_SERVER=y`, and automatically starts both TCP and UDP `iperf3` listeners on port `5201` at boot alongside the HTTP web portal.
+
+If you prefer Zephyr's standalone sample instead:
+
+```bash
+./scripts/build.sh -c hp zephyr/samples/net/zperf -- \
+  -DEXTRA_CONF_FILE=iperf3.conf \
+  -DCONFIG_NET_DHCPV4=y \
+  -DCONFIG_NET_IPV6=n
+
+./scripts/flash.sh -c hp -p /dev/ttyACM0 -r zperf -m
+```
+
+### 2. Board-Side Zephyr Shell Commands
+
+Once booted with an IPv4 address via DHCP (`dualcore_web_demo` auto-starts port `5201`, while standalone `zperf` starts listeners via shell):
+
+```text
+uart:~$ net iface
+uart:~$ zperf tcp download              # start TCP iperf3 server manually (if stopped)
+uart:~$ zperf udp download              # start UDP iperf3 server manually (if stopped)
+uart:~$ zperf tcp upload <HOST_IP> 5201 10 1K
+uart:~$ zperf udp upload <HOST_IP> 5201 10 1470 500M
+```
+
+> **Reverse mode (`-R`) note:** Zephyr's `zperf` `iperf3` server refuses `-R` reverse-mode requests by design (`CONFIG_NET_ZPERF_IPERF3`). To measure board-to-host transmit throughput, run `iperf3 -s` on the host and `zperf tcp upload <HOST_IP> 5201 10 1K` on the board shell.
+
+### 3. Host Commands (`iperf3`)
+
+#### Linux Host
+
+```bash
+# Install iperf3 (Debian / Ubuntu)
+sudo apt update && sudo apt install -y iperf3
+
+# Run iperf3 server on host (for 'zperf tcp/udp upload' from board)
+iperf3 -s
+
+# TCP throughput: host -> board (to board port 5201)
+iperf3 -c <BOARD_IP> -t 10
+
+# UDP throughput: host -> board (to board port 5201)
+iperf3 -c <BOARD_IP> -u -b 500M -t 10
+```
+
+#### Windows Host
+
+```powershell
+# Install iperf3 via winget
+winget install ar51an.iPerf3
+
+# Run iperf3 server on host (for 'zperf tcp/udp upload' from board)
+iperf3.exe -s
+
+# TCP throughput: host -> board (to board port 5201)
+iperf3.exe -c <BOARD_IP> -t 10
+
+# UDP throughput: host -> board (to board port 5201)
+iperf3.exe -c <BOARD_IP> -u -b 500M -t 10
+```
+
+> **Windows Firewall note:** When running `iperf3.exe -s` on Windows, allow inbound TCP/UDP port `5201` on your private LAN profile in Windows Defender Firewall so the ESP32-S31 can connect to the host server.
+
+---
+
+## Offline Documentation (`/fw-docs`)
+
+Generate the offline Read-the-Docs HTML site and single-file standalone documentation (using Doxygen for the C/H API reference and Sphinx `myst_parser` for workspace Markdown guides):
+
+```bash
+# One-time offline wheel cache
+.agents/skills/fw-docs/scripts/fw_docs.sh --fetch-deps
+
+# Build full HTML site + standalone single-file HTML into build/docs/html/
+.agents/skills/fw-docs/scripts/fw_docs.sh --standalone --clean
+
+# Preview locally over HTTP on http://127.0.0.1:8000/
+.agents/skills/fw-docs/scripts/fw_docs.sh --serve 8000
 ```
 
 ---
 
 ## Adding New Applications in `apps/`
 
-1. Create a folder `apps/<my_app>/` containing `CMakeLists.txt`, `prj.conf`, and `src/main.c` (use `apps/hello_world/` as a template).
+1. Create a folder `apps/<my_app>/` containing `CMakeLists.txt`, `prj.conf`, and `src/main.c` (use `apps/hello_dualcore/` as a template).
 2. Build directly by name:
 
 ```bash

@@ -1,22 +1,24 @@
 #!/usr/bin/env bash
-# fw_docs.sh - generate offline HTML documentation (Sphinx + sphinx_rtd_theme, optional single-file HTML).
+# fw_docs.sh - generate offline HTML documentation (Sphinx + sphinx_rtd_theme + Doxygen API, optional standalone HTML & C embed header).
 #
 # Usage:
 #   fw_docs.sh [--app <name>] [--out <dir>] [--clean] [--standalone]
-#              [--no-build] [--fresh-build] [--version <label>] [--open] [--serve [port]]
+#              [--embed-header <path>] [--no-build] [--fresh-build]
+#              [--version <label>] [--open] [--serve [port]]
 #   fw_docs.sh --fetch-deps   (only command that uses the network)
 #
 # Options:
-#   --app <name>       Limit inspection to one app under apps/ (repeatable; default: all apps).
-#   --out <dir>        Output root (default: build/docs). Sources in <out>/src, site in <out>/html.
-#   --clean            Remove <out>/src, <out>/html, and <out>/.doctrees before generating.
-#   --standalone       Also write <out>/html/esp32_s31_docs_<version>_standalone.html.
-#   --no-build         Skip automatic firmware builds; reads existing build/<app> if present.
-#   --fresh-build      Run ./scripts/build.sh -c hp on selected apps before extracting artifacts.
-#   --version <label>  Version label for headers and standalone file name.
-#   --fetch-deps       Download wheels once into ~/.cache/fw-docs/wheels/.
-#   --open             Print the file:// URL of index.html after building.
-#   --serve [port]     Serve <out>/html on 127.0.0.1:<port> (default 8000) after building.
+#   --app <name>           Limit inspection to one app under apps/ (repeatable; default: all apps).
+#   --out <dir>            Output root (default: build/docs). Sources in <out>/src, site in <out>/html.
+#   --clean                Remove <out>/src, <out>/html, and <out>/.doctrees before generating.
+#   --standalone           Also write <out>/html/esp32_s31_docs_<version>_standalone.html.
+#   --embed-header <path>  Write gzipped compact HTML as a C header for on-device web serving.
+#   --no-build             Skip automatic firmware builds; reads existing build/<app> if present.
+#   --fresh-build          Run ./scripts/build.sh -c hp on selected apps before extracting artifacts.
+#   --version <label>      Version label for headers and standalone file name.
+#   --fetch-deps           Download wheels once into ~/.cache/fw-docs/wheels/.
+#   --open                 Print the file:// URL of index.html after building.
+#   --serve [port]         Serve <out>/html on 127.0.0.1:<port> (default 8000) after building.
 #
 # Success: OK   docs <version>  <path>  (<n> files, <m> documented functions, <t>s)
 # Failure: FAIL <step>: <error> + cause: + log: ~/.cache/build-logs/fw-docs.log
@@ -37,6 +39,7 @@ APPS=()
 OUT="$REPO/build/docs"
 CLEAN=0
 STANDALONE=0
+EMBED_HEADER=""
 NOBUILD=0
 FRESH=0
 VERSION_ARG=""
@@ -51,6 +54,7 @@ while [[ $# -gt 0 ]]; do
         --out) OUT="$2"; shift 2 ;;
         --clean) CLEAN=1; shift ;;
         --standalone) STANDALONE=1; shift ;;
+        --embed-header) EMBED_HEADER="$2"; shift 2 ;;
         --no-build) NOBUILD=1; shift ;;
         --fresh-build) FRESH=1; shift ;;
         --version) VERSION_ARG="$2"; shift 2 ;;
@@ -108,7 +112,7 @@ OUT="$(cd "$OUT" && pwd)"
 T0=$(date +%s)
 
 if [[ $CLEAN -eq 1 ]]; then
-    rm -rf "$OUT/src" "$OUT/html" "$OUT/.doctrees"
+    rm -rf "$OUT/src" "$OUT/html" "$OUT/.doctrees" "$OUT/doxygen"
 fi
 
 if [[ $FRESH -eq 1 && $NOBUILD -eq 0 ]]; then
@@ -132,6 +136,7 @@ for a in "${APPS[@]}"; do
 done
 [[ -n "$VERSION_ARG" ]] && GEN_ARGS+=(--version "$VERSION_ARG")
 [[ $STANDALONE -eq 1 ]] && GEN_ARGS+=(--standalone)
+[[ -n "$EMBED_HEADER" ]] && GEN_ARGS+=(--embed-header "$EMBED_HEADER")
 
 if ! "$VENV/bin/python" "$SKILL_DIR/scripts/gen_docs.py" "${GEN_ARGS[@]}" >> "$LOG" 2>&1; then
     fail "gen_docs" "source generation failed" "check $LOG"
@@ -150,12 +155,19 @@ T1=$(date +%s)
 DT=$((T1 - T0))
 
 STATS="$OUT/src/stats.json"
-VER="dev"; FNS=0; SA_PATH=""; SA_BYTES=0
+VER="dev"; FNS=0; SA_PATH=""; SA_BYTES=0; EMB_PATH=""; EMB_BYTES=0
 if [[ -f "$STATS" ]]; then
-    read -r VER FNS SA_PATH SA_BYTES < <("$VENV/bin/python" - "$STATS" <<'PY'
+    read -r VER FNS SA_PATH SA_BYTES EMB_PATH EMB_BYTES < <("$VENV/bin/python" - "$STATS" <<'PY'
 import json, sys
 d = json.load(open(sys.argv[1]))
-print(d.get("version", "dev"), d.get("functions", 0), d.get("standalone_path", "-"), d.get("standalone_bytes", 0))
+print(
+    d.get("version", "dev"),
+    d.get("functions", 0),
+    d.get("standalone_path", "-") or "-",
+    d.get("standalone_bytes", 0),
+    d.get("embed_header", "-") or "-",
+    d.get("embed_bytes", 0),
+)
 PY
 )
 fi
@@ -166,6 +178,10 @@ echo "OK   docs ${VER}  ${REL_INDEX}  (${HTML_COUNT} html files, ${FNS} document
 if [[ $STANDALONE -eq 1 && -n "$SA_PATH" && "$SA_PATH" != "-" && -f "$SA_PATH" ]]; then
     REL_SA="${SA_PATH#"$REPO"/}"
     echo "OK   docs standalone  ${REL_SA}  (${SA_BYTES} bytes)"
+fi
+if [[ -n "$EMB_PATH" && "$EMB_PATH" != "-" && -f "$EMB_PATH" ]]; then
+    REL_EMB="${EMB_PATH#"$REPO"/}"
+    echo "OK   docs embed  ${REL_EMB}  (${EMB_BYTES} bytes gz)"
 fi
 [[ $OPEN -eq 1 ]] && echo "file://${OUT}/html/index.html"
 

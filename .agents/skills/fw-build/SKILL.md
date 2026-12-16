@@ -9,7 +9,7 @@ Wraps `./scripts/build.sh` cleanly, keeps verbose west/ninja output in `~/.cache
 
 ## Run
 ```bash
-.agents/skills/fw-build/scripts/fw_build.sh --app lvgl_eth_demo --core hp
+.agents/skills/fw-build/scripts/fw_build.sh --app dualcore_web_demo --core hp
 .agents/skills/fw-build/scripts/fw_build.sh --app hello_dualcore --core both --pristine
 ```
 

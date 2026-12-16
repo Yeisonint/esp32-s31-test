@@ -19,6 +19,10 @@ Applies to all C, C++, Kconfig, Devicetree overlay, and CMake files under `apps/
 - **D-cache & AXI GDMA**: ESP32-S31 enables 64-byte D-cache (`CONFIG_DCACHE_LINE_SIZE=64`) and AXI GDMA
   (`&dma_axi`, 32-byte alignment). Align DMA-transferred static buffers (e.g. `CONFIG_LV_Z_VDB_ALIGN=64`) and
   size single SPI DMA chunks within `4092` bytes when avoiding multi-descriptor splits.
+- **WeAct TFT pad drive (mandatory)**: every app that drives the WeAct ILI9341 TFT on SPI2 must add
+  `../common/weact_tft/weact_tft_pads.c` to `target_sources(app ...)`. At the default (strongest) pad
+  drive, `SCLK` ringing locks up the ILI9341 and the panel shows white/grey stripes. Do not copy the fix
+  inline; see `hardware/weact-tft-lcd-module.md` (Signal Integrity).
 - **PSRAM `.bss` relocation**: when SRAM (`sram0_0_seg`) is tight with Wi-Fi + BLE + TLS/SSH + LVGL enabled,
   relocate CPU-only `.bss` archives via `CONFIG_SOC_FAMILY_ESPRESSIF_SPIRAM_BSS_RELOC_LIBS_AND_OBJS`.
   Keep DMA descriptors, ISR handlers, and hardware peripheral state in internal SRAM.

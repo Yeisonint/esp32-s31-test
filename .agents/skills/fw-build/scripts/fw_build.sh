@@ -50,7 +50,7 @@ fail() {
     exit 1
 }
 
-[[ -n "$APP" ]] || fail "build" "missing --app <name>" "pass --app lvgl_eth_demo or similar"
+[[ -n "$APP" ]] || fail "build" "missing --app <name>" "pass --app dualcore_web_demo or similar"
 
 CMD=("$REPO/scripts/build.sh" -c "$CORE")
 [[ $PRISTINE -eq 1 ]] && CMD+=(-p)

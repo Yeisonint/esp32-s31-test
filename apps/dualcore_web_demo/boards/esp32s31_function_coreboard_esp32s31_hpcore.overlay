@@ -13,11 +13,18 @@
 		zephyr,console = &usb_serial;
 		zephyr,shell-uart = &usb_serial;
 		zephyr,display = &ili9341;
+		zephyr,ipc_shm = &ipc_shm;
+		zephyr,ipc = &mbox0;
 	};
 
 	zephyr,user {
 		tft-bl-gpios = <&gpio1 17 GPIO_ACTIVE_HIGH>;  /* GPIO49 */
-		touch-cs-gpios = <&gpio1 14 GPIO_ACTIVE_LOW>; /* GPIO46 */
+	};
+
+	mbox-consumer {
+		compatible = "vnd,mbox-consumer";
+		mboxes = <&mbox0 0>, <&mbox0 1>;
+		mbox-names = "tx", "rx";
 	};
 
 	mipi_dbi_tft: mipi_dbi_tft {
@@ -105,6 +112,21 @@
 	cs-gpios = <&gpio1 13 GPIO_ACTIVE_LOW>, /* GPIO45: ILI9341 CS */
 		   <&gpio1 14 GPIO_ACTIVE_LOW>; /* GPIO46: XPT2046 T_CS */
 	status = "okay";
+
+	xpt2046: xpt2046@1 {
+		compatible = "xptek,xpt2046";
+		reg = <1>;
+		spi-max-frequency = <DT_FREQ_M(2)>;
+		int-gpios = <&gpio1 11 (GPIO_ACTIVE_LOW | GPIO_PULL_UP)>; /* GPIO43: TPEN */
+		touchscreen-size-x = <240>;
+		touchscreen-size-y = <320>;
+		min-x = <200>;
+		min-y = <200>;
+		max-x = <3900>;
+		max-y = <3900>;
+		z-threshold = <100>;
+		reads = <4>;
+	};
 };
 
 &i2c1 {

@@ -92,6 +92,6 @@ echo "[5/5] Installing minimal Python dependencies (base, hal_espressif, mcuboot
 echo ""
 echo "============================================================"
 echo "Setup completed successfully."
-echo "Test building hello_world for both cores with:"
-echo "  ./scripts/build.sh hello_world"
+echo "Test building dualcore_web_demo for HP + LP cores with:"
+echo "  ./scripts/build.sh -c hp dualcore_web_demo"
 echo "============================================================"

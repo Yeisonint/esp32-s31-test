@@ -15,7 +15,7 @@ Usage: $(basename "$0") [options] <app> [-- <extra_west_build_args>]
 Build a Zephyr application for ESP32-S31 (hpcore, lpcore, or both).
 
 Arguments:
-  <app>                     Folder name under apps/ (e.g. hello_world),
+  <app>                     Folder name under apps/ (e.g. dualcore_web_demo),
                             relative path to a Zephyr app, or absolute path.
 
 Options:
@@ -29,11 +29,11 @@ Options:
   -h, --help                Show this help message.
 
 Examples:
-  $(basename "$0") hello_world
-  $(basename "$0") -c hp hello_world
-  $(basename "$0") -c lp -p hello_world
+  $(basename "$0") dualcore_web_demo
+  $(basename "$0") -c hp dualcore_web_demo
+  $(basename "$0") -c hp -p hello_dualcore
   $(basename "$0") -c hp --no-sysbuild /absolute/path/to/my_app
-  $(basename "$0") -S espressif-flash-16M hello_world -- -DCONFIG_LOG=y
+  $(basename "$0") -S espressif-flash-16M dualcore_web_demo -- -DCONFIG_LOG=y
 EOF
 }
 
