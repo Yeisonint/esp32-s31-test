@@ -1,0 +1,89 @@
+diff --git a/drivers/ethernet/Kconfig.esp32 b/drivers/ethernet/Kconfig.esp32
+index 1e465ad04f0..b980413c983 100644
+--- a/drivers/ethernet/Kconfig.esp32
++++ b/drivers/ethernet/Kconfig.esp32
+@@ -9,6 +9,7 @@ menuconfig ETH_ESP32
+ 	depends on SOC_SERIES_ESP32 || SOC_SERIES_ESP32P4 || SOC_SERIES_ESP32S31
+ 	depends on DT_HAS_ESPRESSIF_ESP32_ETH_ENABLED
+ 	select ETH_PHY_DRIVER
++	select NET_CHECKSUM_OFFLOAD_SUPPORTED
+ 	help
+ 	  Enable ESP32 Ethernet driver.
+ 
+diff --git a/drivers/ethernet/eth_esp32.c b/drivers/ethernet/eth_esp32.c
+index 1f16711367a..86f30d19170 100644
+--- a/drivers/ethernet/eth_esp32.c
++++ b/drivers/ethernet/eth_esp32.c
+@@ -353,7 +353,9 @@ static uint32_t eth_esp32_validate_rx_frame(struct eth_esp32_dev_data *dev_data,
+ {
+ 	uint32_t ret_len;
+ 
+-	if (last_desc->RDES0.ErrSummary) {
++	if (last_desc->RDES0.ErrSummary ||
++	    (!last_desc->ExtendedStatus.IPChecksumBypass &&
++	     (last_desc->ExtendedStatus.IPHeadErr || last_desc->ExtendedStatus.IPPayloadErr))) {
+ 		eth_esp32_drop_rx_frame(dev_data, first_desc, last_desc);
+ 		return 0;
+ 	}
+@@ -376,11 +378,10 @@ static struct net_pkt *eth_esp32_receive_frame(struct eth_esp32_dev_data *dev_da
+ 	struct net_pkt *pkt;
+ 	uint32_t frame_len = 0;
+ 	uint32_t used_descs = 0;
+-	uint32_t frame_count = 0;
+ 
+ 	*frames_remaining = 0;
+ 
+-	/* Find a complete frame and count remaining frames */
++	/* Find the first complete frame */
+ 	while ((desc_iter->RDES0.Own == EMAC_LL_DMADESC_OWNER_CPU) &&
+ 	       (used_descs < CONFIG_ETH_ESP32_DMA_RX_BUFFER_NUM)) {
+ 		used_descs++;
+@@ -389,13 +390,11 @@ static struct net_pkt *eth_esp32_receive_frame(struct eth_esp32_dev_data *dev_da
+ 			first_desc = desc_iter;
+ 		}
+ 
+-		if (desc_iter->RDES0.LastDescriptor) {
+-			frame_count++;
+-			if (frame_count == 1 && first_desc != NULL) {
+-				frame_len = eth_esp32_validate_rx_frame(dev_data, first_desc,
+-									desc_iter);
+-				last_desc = desc_iter;
+-			}
++		if (desc_iter->RDES0.LastDescriptor && first_desc != NULL) {
++			frame_len = eth_esp32_validate_rx_frame(dev_data, first_desc,
++								desc_iter);
++			last_desc = desc_iter;
++			break;
+ 		}
+ 		desc_iter = rx_desc_next(dev_data, desc_iter);
+ 	}
+@@ -404,7 +403,10 @@ static struct net_pkt *eth_esp32_receive_frame(struct eth_esp32_dev_data *dev_da
+ 		return NULL;
+ 	}
+ 
+-	*frames_remaining = frame_count - 1;
++	eth_dma_rx_descriptor_t *next_desc = rx_desc_next(dev_data, last_desc);
++
++	*frames_remaining = (next_desc != first_desc &&
++			     next_desc->RDES0.Own == EMAC_LL_DMADESC_OWNER_CPU) ? 1U : 0U;
+ 
+ 	if (frame_len == 0) {
+ 		return NULL;
+@@ -463,7 +465,8 @@ static struct net_pkt *eth_esp32_receive_frame(struct eth_esp32_dev_data *dev_da
+ static enum ethernet_hw_caps eth_esp32_caps(const struct device *dev __unused,
+ 					    struct net_if *iface __unused)
+ {
+-	enum ethernet_hw_caps caps = ETHERNET_LINK_10BASE | ETHERNET_LINK_100BASE;
++	enum ethernet_hw_caps caps = ETHERNET_LINK_10BASE | ETHERNET_LINK_100BASE |
++				     ETHERNET_HW_RX_CHKSUM_OFFLOAD;
+ 
+ 	if (ETH_ESP32_RGMII) {
+ 		caps |= ETHERNET_LINK_1000BASE;
+@@ -764,6 +767,7 @@ int eth_esp32_initialize(const struct device *dev)
+ 
+ 	eth_esp32_reset_desc_chain(dev_data);
+ 	emac_hal_init_mac_default(&dev_data->hal);
++	emac_hal_enable_flow_ctrl(&dev_data->hal, true);
+ 
+ 	/*
+ 	 * The MAC filters out multicast destinations by default, which drops
