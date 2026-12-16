@@ -1,6 +1,6 @@
 ---
 name: fw-docs
-description: Generates offline ESP32-S31 Zephyr firmware documentation (Sphinx + sphinx_rtd_theme, plus optional single-file standalone HTML) covering workspace overview, hardware pinouts/images, applications, memory/artifacts summary, and documented-function API reference. Use when asked to generate or update project documentation.
+description: Generates offline ESP32-S31 Zephyr firmware documentation (Sphinx + Doxygen API grouped by app/file, Type Glossary, interactive source viewer, and unified standalone/embedded HTML with Test Console navigation). Use when asked to generate or update project documentation.
 model: haiku
 allowed-tools: Bash(cat:*)
 ---

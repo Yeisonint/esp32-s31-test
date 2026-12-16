@@ -196,6 +196,37 @@ unset ZEPHYR_BASE
 
 cd "${ROOT_DIR}"
 
+APPLIED_ZEPHYR_PATCHES=()
+
+cleanup_zephyr_patches() {
+    local count=${#APPLIED_ZEPHYR_PATCHES[@]}
+    [[ ${count} -gt 0 ]] || return 0
+    for (( idx=count-1; idx>=0; idx-- )); do
+        local p="${APPLIED_ZEPHYR_PATCHES[$idx]}"
+        if git -C "${ROOT_DIR}/zephyr" apply --reverse --check "${p}" >/dev/null 2>&1; then
+            if git -C "${ROOT_DIR}/zephyr" apply --reverse "${p}" >/dev/null 2>&1; then
+                echo "Reverted Zephyr patch: $(basename "${p}")"
+            fi
+        fi
+    done
+    APPLIED_ZEPHYR_PATCHES=()
+}
+
+apply_zephyr_patches() {
+    local patch_dir="${ROOT_DIR}/patches/zephyr"
+    [[ -d "${patch_dir}" ]] || return 0
+    for p in "${patch_dir}"/*.patch; do
+        [[ -e "${p}" ]] || continue
+        if git -C "${ROOT_DIR}/zephyr" apply --reverse --check "${p}" >/dev/null 2>&1; then
+            echo "Zephyr patch already applied: $(basename "${p}")"
+        else
+            git -C "${ROOT_DIR}/zephyr" apply "${p}"
+            APPLIED_ZEPHYR_PATCHES+=("${p}")
+            echo "Applied Zephyr patch for build: $(basename "${p}")"
+        fi
+    done
+}
+
 build_core() {
     local core="$1"
     local board=""
@@ -243,6 +274,9 @@ build_core() {
     find "${out_dir}" -maxdepth 3 \( -name "zephyr.bin" -o -name "zephyr.elf" \) | sort | sed 's/^/  - /'
     echo ""
 }
+
+trap cleanup_zephyr_patches EXIT INT TERM
+apply_zephyr_patches
 
 for core in "${CORES[@]}"; do
     build_core "${core}"

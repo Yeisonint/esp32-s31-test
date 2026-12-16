@@ -104,6 +104,11 @@ static struct touch_event_rec touch_hist[TOUCH_HISTORY_MAX];
 static size_t touch_hist_count;
 static size_t touch_hist_head;
 
+/**
+ * @brief Convert PHY link speed enum to display string.
+ * @param speed Link speed enum.
+ * @return String description of link speed.
+ */
 static const char *phy_speed_to_str(enum phy_link_speed speed)
 {
 	if (PHY_LINK_IS_SPEED_1000M(speed)) {
@@ -270,6 +275,12 @@ INPUT_CALLBACK_DEFINE(DEVICE_DT_GET(DT_NODELABEL(xpt2046)), touch_input_cb, NULL
 
 /**
  * @brief ICMPv4 echo reply handler tracking gateway ping success and RTT.
+ * @param ctx ICMP context pointer.
+ * @param pkt Network packet pointer.
+ * @param ip_hdr IP header pointer.
+ * @param icmp_hdr ICMP header pointer.
+ * @param user_data User context pointer.
+ * @return Network verdict status.
  */
 static enum net_verdict icmp_reply_cb(struct net_icmp_ctx *ctx,
 				      struct net_pkt *pkt,
@@ -293,6 +304,12 @@ static enum net_verdict icmp_reply_cb(struct net_icmp_ctx *ctx,
 	return NET_OK;
 }
 
+/**
+ * @brief Network event handler for interface up and down events.
+ * @param cb Network management callback structure.
+ * @param mgmt_event Network event type.
+ * @param iface Network interface pointer.
+ */
 static void net_event_handler(struct net_mgmt_event_callback *cb,
 			      uint64_t mgmt_event,
 			      struct net_if *iface)
@@ -310,6 +327,10 @@ static void net_event_handler(struct net_mgmt_event_callback *cb,
 	net_state_dirty = true;
 }
 
+/**
+ * @brief Refresh IPv4 address and gateway state from network interface.
+ * @param iface Network interface pointer.
+ */
 static void refresh_ipv4_state(struct net_if *iface)
 {
 	if (iface == NULL) {
@@ -366,6 +387,10 @@ static void refresh_ipv4_state(struct net_if *iface)
 	}
 }
 
+/**
+ * @brief Build main LVGL TFT graphical user interface.
+ * @param tft_disp TFT display device pointer.
+ */
 static void build_tft_ui(lv_display_t *tft_disp)
 {
 	lv_display_set_default(tft_disp);
@@ -456,6 +481,10 @@ static void build_tft_ui(lv_display_t *tft_disp)
 	lv_obj_add_flag(tft_touch_dot, LV_OBJ_FLAG_HIDDEN);
 }
 
+/**
+ * @brief Build OLED status display user interface.
+ * @param oled_disp OLED display device pointer.
+ */
 static void build_oled_ui(lv_display_t *oled_disp)
 {
 	lv_display_set_default(oled_disp);
@@ -477,6 +506,12 @@ static void build_oled_ui(lv_display_t *oled_disp)
 	lv_label_set_text(oled_line_lbls[2], "ETH: waiting...");
 }
 
+/**
+ * @brief Update UI labels with current network, link, and touch status.
+ * @param link_state Ethernet link state pointer.
+ * @param has_tft True if TFT display is active.
+ * @param has_oled True if OLED display is active.
+ */
 static void update_ui_labels(const struct phy_link_state *link_state,
 			     bool has_tft,
 			     bool has_oled)
@@ -725,12 +760,8 @@ static void start_zperf_servers(void)
 }
 
 /**
- * @brief HP core entry point: initializes displays, touch, LP mailbox IPC, Ethernet, and web portal.
- *
- * Runs the LVGL event/render loop on the HP core while the LP core generates 1 Hz mailbox
- * heartbeats and the dedicated HTTP thread serves the browser test console and embedded docs.
- *
- * @return 0 on exit (runs an infinite service loop).
+ * @brief HP core entry point.
+ * @return 0 on exit.
  */
 int main(void)
 {

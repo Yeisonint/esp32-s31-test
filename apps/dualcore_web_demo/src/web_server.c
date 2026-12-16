@@ -124,6 +124,13 @@ static const char INDEX_HTML[] =
 	"pollStatus();pollScreen();setInterval(pollStatus,900);setInterval(pollScreen,1200);"
 	"</script></body></html>\n";
 
+/**
+ * @brief Send all buffer bytes over TCP socket.
+ * @param sock Socket descriptor.
+ * @param buf Data buffer pointer.
+ * @param len Number of bytes to send.
+ * @return 0 on success, -1 on error.
+ */
 static int send_all(int sock, const void *buf, size_t len)
 {
 	const uint8_t *p = (const uint8_t *)buf;
@@ -140,6 +147,13 @@ static int send_all(int sock, const void *buf, size_t len)
 	return 0;
 }
 
+/**
+ * @brief Escape special JSON characters in source string.
+ * @param dst Destination buffer pointer.
+ * @param dst_len Destination buffer length.
+ * @param src Source string pointer.
+ * @return Number of characters written.
+ */
 static size_t json_escape(char *dst, size_t dst_len, const char *src)
 {
 	size_t j = 0;
@@ -163,6 +177,15 @@ static size_t json_escape(char *dst, size_t dst_len, const char *src)
 	return j;
 }
 
+/**
+ * @brief Send HTTP response header and optional body over socket.
+ * @param sock Socket descriptor.
+ * @param status HTTP status line string.
+ * @param ctype Content-Type header string.
+ * @param extra_hdr Optional additional headers.
+ * @param body Response body buffer.
+ * @param body_len Response body length.
+ */
 static void send_http_response(int sock, const char *status, const char *ctype,
 			       const char *extra_hdr, const void *body, size_t body_len)
 {
@@ -182,6 +205,10 @@ static void send_http_response(int sock, const char *status, const char *ctype,
 	}
 }
 
+/**
+ * @brief Handle system status JSON API request.
+ * @param sock Socket descriptor.
+ */
 static void handle_status_json(int sock)
 {
 	struct app_status_snapshot snap;
@@ -231,6 +258,10 @@ static void handle_status_json(int sock)
 	}
 }
 
+/**
+ * @brief Handle incoming HTTP client request and dispatch route.
+ * @param client_sock Connected client socket descriptor.
+ */
 static void handle_client(int client_sock)
 {
 	int total = 0;
@@ -297,7 +328,8 @@ static void handle_client(int client_sock)
 	if (strcmp(method, "GET") == 0 && strcmp(path, "/") == 0) {
 		send_http_response(client_sock, "200 OK", "text/html; charset=utf-8", NULL,
 				   INDEX_HTML, sizeof(INDEX_HTML) - 1U);
-	} else if (strcmp(method, "GET") == 0 && strcmp(path, "/docs") == 0) {
+	} else if (strcmp(method, "GET") == 0 &&
+		   (strcmp(path, "/docs") == 0 || strcmp(path, "/docs/") == 0)) {
 		send_http_response(client_sock, "200 OK", "text/html; charset=utf-8",
 				   "Content-Encoding: gzip\r\n",
 				   embedded_docs_html_gz, embedded_docs_html_gz_len);
@@ -332,6 +364,9 @@ static void handle_client(int client_sock)
 
 /**
  * @brief Background HTTP server thread loop accepting browser requests on port 80.
+ * @param p1 Thread parameter 1.
+ * @param p2 Thread parameter 2.
+ * @param p3 Thread parameter 3.
  */
 static void web_server_thread(void *p1, void *p2, void *p3)
 {

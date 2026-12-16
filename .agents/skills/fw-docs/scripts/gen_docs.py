@@ -17,7 +17,7 @@ sys.path.insert(0, SCRIPT_DIR)
 
 import api_extract  # noqa: E402
 import site_render as sr  # noqa: E402
-from site_render import T, cell_code, fn_card, tbl, usage_bar  # noqa: E402
+from site_render import T, build_type_matcher, cell_code, fn_card, tbl, type_card, usage_bar  # noqa: E402
 
 
 def read(path, default=""):
@@ -256,42 +256,146 @@ def build_apps_page(apps):
     return {"id": "apps", "title": "Applications & Memory", "blocks": blocks}
 
 
-def build_api_page(apps, work_dir):
-    """Extract documented C/H functions via Doxygen XML and render searchable API cards."""
+def _collect_source_files(apps):
+    """Collect C/H source files across selected apps plus shared apps/common helpers."""
+    scan_dirs = list(apps)
+    if os.path.isdir(os.path.join(REPO, "apps", "common")) and "common" not in scan_dirs:
+        scan_dirs.append("common")
     src_files = []
-    for app in apps:
-        app_dir = os.path.join(REPO, "apps", app)
-        for dp, _, fn in os.walk(app_dir):
+    for name in scan_dirs:
+        root = os.path.join(REPO, "apps", name)
+        if not os.path.isdir(root):
+            continue
+        for dp, _, fn in os.walk(root):
             if any(skip in dp for skip in ("/build", "/graphify-out")):
                 continue
             for f in fn:
-                if f.endswith((".c", ".h", ".cpp", ".hpp")):
-                    src_files.append(os.path.relpath(os.path.join(dp, f), REPO))
-    items = api_extract.extract_files(REPO, src_files, work_dir=work_dir)
+                if f.endswith((".c", ".h", ".cpp", ".hpp")) and f != "docs_bundle.h":
+                    src_files.append(os.path.relpath(os.path.join(dp, f), REPO).replace(os.sep, "/"))
+    return sorted(src_files)
 
-    cards_html = [
+
+def _file_sort_key(repo_file):
+    is_remote = "/remote/" in repo_file
+    is_hdr = repo_file.endswith((".h", ".hpp"))
+    return (1 if is_remote else 0, 0 if is_hdr else 1, repo_file)
+
+
+def build_api_page(functions, types, type_matcher):
+    """Render functions grouped strictly by App -> File with clickable source & type links."""
+    by_app = {}
+    file_set = set()
+    for it in functions:
+        by_app.setdefault(it["app"], {}).setdefault(it["repo_file"], []).append(it)
+        file_set.add(it["repo_file"])
+
+    app_order = sorted(by_app.keys(), key=lambda a: (1 if a == "common" else 0, a))
+    pills = ['<button type="button" class="fw-pill on" data-scope="api-cards" data-group="all">All</button>']
+    for app in app_order:
+        pills.append('<button type="button" class="fw-pill" data-scope="api-cards" data-group="%s">%s</button>' % (
+            T(app), T(app)))
+
+    out = [
+        '<div class="fw-toolbar">',
+        '<div class="fw-pills">%s</div>' % "".join(pills),
         '<input class="fw-filter" type="search" data-scope="api-cards" data-count="api-count" '
-        'placeholder="Filter Doxygen API functions (name, file, @brief)...">'
-        '<div class="fw-count"><span>%d documented function(s)</span><span id="api-count"></span></div>'
-        '<div id="api-cards">' % len(items)
+        'placeholder="Filter functions by name, file, parameter, type, or @brief...">',
+        '</div>',
+        '<div class="fw-count">'
+        '<span>%d app(s)</span>'
+        '<span>%d file(s)</span>'
+        '<span>%d function(s)</span>'
+        '<a class="glossary-pill" href="#glossary-top">%d type(s) in Type Glossary &rarr;</a>'
+        '<span id="api-count"></span>'
+        '</div>'
+        '<div id="api-cards">' % (len(app_order), len(file_set), len(functions), len(types)),
     ]
-    cur_file = None
-    for it in items:
-        if it["repo_file"] != cur_file:
-            cur_file = it["repo_file"]
-            cards_html.append("<h3>%s</h3>" % T(cur_file))
-        cards_html.append(fn_card(it))
-    if not items:
-        cards_html.append(
-            '<div class="fw-note">No Doxygen-commented functions (<code>/** ... */</code>, '
-            '<code>///</code>) found in the selected application sources yet.</div>'
-        )
-    cards_html.append("</div>")
+
+    for app in app_order:
+        files_map = by_app[app]
+        app_total = sum(len(v) for v in files_map.values())
+        out.append('<div class="api-app" data-app="%s">' % T(app))
+        out.append('<h2 class="app-hdr"><span>App: <code>%s</code></span>'
+                   '<span class="app-cnt">%d file(s) &middot; %d function(s)</span></h2>' % (
+                       T(app), len(files_map), app_total))
+        for rf in sorted(files_map.keys(), key=_file_sort_key):
+            fns = sorted(files_map[rf], key=lambda x: (x["line"], x["name"]))
+            core = fns[0].get("core", "HP Core")
+            core_cls = "badge core lp" if "LP" in core else ("badge core shared" if "Shared" in core else "badge core")
+            out.append(
+                '<details class="api-file" open>'
+                '<summary><span class="file-path">%s</span>'
+                '<span class="%s">%s</span>'
+                '<span class="file-cnt">%d fn</span></summary>' % (T(rf), core_cls, T(core), len(fns))
+            )
+            for it in fns:
+                out.append(fn_card(it, type_matcher=type_matcher, glossary_prefix="#"))
+            out.append('</details>')
+        out.append('</div>')
+
+    if not functions:
+        out.append('<div class="fw-note">No C/H functions found in the selected application sources.</div>')
+    out.append('</div>')
+
     return {
         "id": "api",
-        "title": "API Reference (Doxygen)",
-        "blocks": [("html", "".join(cards_html))],
-        "fn_count": len(items),
+        "title": "API Reference",
+        "blocks": [("html", "".join(out))],
+        "fn_count": len(functions),
+    }
+
+
+def build_glossary_page(types, type_matcher):
+    """Render the interactive Type Glossary covering app structs and Zephyr/LVGL types."""
+    app_types = [t for t in types if t["origin_group"] == "app"]
+    zephyr_types = [t for t in types if t["origin_group"] == "zephyr"]
+    lvgl_types = [t for t in types if t["origin_group"] == "lvgl"]
+
+    pills = [
+        '<button type="button" class="fw-pill on" data-scope="glossary-cards" data-group="all">All</button>',
+        '<button type="button" class="fw-pill" data-scope="glossary-cards" data-group="app">App Types</button>',
+        '<button type="button" class="fw-pill" data-scope="glossary-cards" data-group="zephyr">Zephyr RTOS</button>',
+        '<button type="button" class="fw-pill" data-scope="glossary-cards" data-group="lvgl">LVGL</button>',
+    ]
+    out = [
+        '<div id="glossary-top"></div>',
+        '<div class="fw-toolbar">',
+        '<div class="fw-pills">%s</div>' % "".join(pills),
+        '<input class="fw-filter" type="search" data-scope="glossary-cards" data-count="glossary-count" '
+        'placeholder="Filter types by name, member, header, or description...">',
+        '</div>',
+        '<div class="fw-count">'
+        '<span>%d total type(s)</span>'
+        '<span>%d app</span>'
+        '<span>%d Zephyr RTOS</span>'
+        '<span>%d LVGL</span>'
+        '<span id="glossary-count"></span>'
+        '</div>'
+        '<div id="glossary-cards">' % (len(types), len(app_types), len(zephyr_types), len(lvgl_types)),
+    ]
+
+    ext_types = zephyr_types + lvgl_types
+    for title, group_list in (
+        ("Application Types (apps/)", app_types),
+        ("Zephyr RTOS & LVGL Types", ext_types),
+    ):
+        if not group_list:
+            continue
+        out.append('<div class="glossary-sec"><h2 class="app-hdr"><span>%s</span>'
+                   '<span class="app-cnt">%d type(s)</span></h2>' % (T(title), len(group_list)))
+        for tp in group_list:
+            out.append(type_card(tp, type_matcher=type_matcher, glossary_prefix="#", api_prefix="#"))
+        out.append('</div>')
+
+    if not types:
+        out.append('<div class="fw-note">No struct, enum, or typedef definitions extracted.</div>')
+    out.append('</div>')
+
+    return {
+        "id": "glossary",
+        "title": "Type Glossary",
+        "blocks": [("html", "".join(out))],
+        "type_count": len(types),
     }
 
 
@@ -346,12 +450,19 @@ def main():
     apps = discover_apps(a.app)
 
     copy_hw_images(out_src)
-    api_pg = build_api_page(apps, work_dir=out_dir)
+    src_files = _collect_source_files(apps)
+    api_data = api_extract.extract_api(REPO, src_files, work_dir=out_dir)
+    functions = api_data["functions"]
+    types = api_data["types"]
+    type_matcher = build_type_matcher(types)
+    api_pg = build_api_page(functions, types, type_matcher)
+    glossary_pg = build_glossary_page(types, type_matcher)
     pages = [
         build_readme_page(),
         build_hardware_page(),
         build_apps_page(apps),
         api_pg,
+        glossary_pg,
     ]
 
     n_written = sr.write_sphinx(out_src, pages, version, SKILL_DIR)
@@ -382,6 +493,7 @@ def main():
         "apps": apps,
         "written": n_written,
         "functions": api_pg.get("fn_count", 0),
+        "types": glossary_pg.get("type_count", 0),
         "standalone_path": standalone_path,
         "standalone_bytes": standalone_bytes,
         "embed_header": os.path.abspath(a.embed_header) if a.embed_header else "",

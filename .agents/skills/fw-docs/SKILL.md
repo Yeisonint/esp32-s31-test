@@ -33,7 +33,13 @@ Generates an offline Read-the-Docs Sphinx HTML site (`build/docs/html/index.html
 1. **Project Guide** (`readme`): directly renders root `README.md` (workspace setup, build/flash commands, `zperf`/`iperf3` guide).
 2. **Hardware Reference** (`hardware`): directly renders `hardware/README.md` + board/display Markdown sheets with copied images.
 3. **Applications & Memory** (`apps`): app matrix, memory/artifact tables from `build/<app>/`, and each app's `README.md` rendered once.
-4. **API Reference (Doxygen)** (`api`): Doxygen XML (`doxygen`) extraction of documented `/** ... */` / `///` C/H functions in `apps/`.
+4. **API Reference** (`api`): Doxygen XML extraction grouped by App -> File (`apps/`), showing concise what/params/returns, expandable C source viewer, and clickable type cross-references.
+5. **Type Glossary** (`glossary`): app structs/enums plus referenced Zephyr RTOS and LVGL types with member layouts, C definitions, and clickable caller references.
+
+Both the standalone/embedded HTML (`/docs`, with unified ESP32-S31 Web Console / LCD dark navy + cyan theme and `<- Test Console` return link to `/`) and the Sphinx RTD site are generated from the same sources.
+
+## Code Documentation Pass (`tier: small`)
+Before generating `/fw-docs`, run a small-tier (`haiku` / `hydrogen`) documentation pass on any newly added C/H functions or structs under `apps/` using concise, non-verbose Doxygen (`@brief`, `@param`, `@return`, and struct field `/**< ... */`).
 
 ## Output contract
 - Success:

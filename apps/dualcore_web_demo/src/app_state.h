@@ -23,42 +23,42 @@
  * @brief Single recorded XPT2046 touch event for web telemetry.
  */
 struct touch_event_rec {
-	int32_t x;
-	int32_t y;
-	bool pressed;
-	int64_t uptime_ms;
+	int32_t x; /**< Touch X coordinate */
+	int32_t y; /**< Touch Y coordinate */
+	bool pressed; /**< Touch pressed state */
+	int64_t uptime_ms; /**< Uptime timestamp in milliseconds */
 };
 
 /**
  * @brief Snapshot of dual-core, display, touch, and Ethernet state for the web console.
  */
 struct app_status_snapshot {
-	int64_t hp_uptime_ms;
-	uint32_t lp_heartbeats;
-	int64_t lp_last_seen_ms;
-	bool tft_ready;
-	bool oled_ready;
-	bool touch_ready;
-	bool link_up;
-	char speed_str[16];
-	char ip_str[NET_IPV4_ADDR_LEN];
-	char gw_str[NET_IPV4_ADDR_LEN];
-	uint32_t ping_ok;
-	uint32_t ping_fail;
-	int64_t last_rtt_ms;
-	uint64_t eth_rx_bytes;
-	uint64_t eth_tx_bytes;
-	uint32_t eth_rx_pkts;
-	uint32_t eth_tx_pkts;
-	char tft_msg[TFT_MSG_MAX_LEN];
-	bool oled_custom_mode;
-	char oled_lines[OLED_MAX_LINES][OLED_LINE_MAX_LEN];
-	bool touch_pressed;
-	int32_t touch_x;
-	int32_t touch_y;
-	uint32_t touch_count;
-	size_t touch_hist_len;
-	struct touch_event_rec touch_hist[TOUCH_HISTORY_MAX];
+	int64_t hp_uptime_ms; /**< HP core uptime in milliseconds */
+	uint32_t lp_heartbeats; /**< LP core heartbeat count */
+	int64_t lp_last_seen_ms; /**< LP core last seen timestamp */
+	bool tft_ready; /**< TFT display readiness flag */
+	bool oled_ready; /**< OLED display readiness flag */
+	bool touch_ready; /**< Touch controller readiness flag */
+	bool link_up; /**< Ethernet link up status */
+	char speed_str[16]; /**< Ethernet link speed string */
+	char ip_str[NET_IPV4_ADDR_LEN]; /**< IPv4 address string */
+	char gw_str[NET_IPV4_ADDR_LEN]; /**< Gateway IPv4 address string */
+	uint32_t ping_ok; /**< Successful ping count */
+	uint32_t ping_fail; /**< Failed ping count */
+	int64_t last_rtt_ms; /**< Last ping RTT in milliseconds */
+	uint64_t eth_rx_bytes; /**< Ethernet received bytes */
+	uint64_t eth_tx_bytes; /**< Ethernet transmitted bytes */
+	uint32_t eth_rx_pkts; /**< Ethernet received packets */
+	uint32_t eth_tx_pkts; /**< Ethernet transmitted packets */
+	char tft_msg[TFT_MSG_MAX_LEN]; /**< TFT custom message string */
+	bool oled_custom_mode; /**< OLED custom text mode active */
+	char oled_lines[OLED_MAX_LINES][OLED_LINE_MAX_LEN]; /**< OLED custom text lines */
+	bool touch_pressed; /**< Current touch pressed status */
+	int32_t touch_x; /**< Current touch X coordinate */
+	int32_t touch_y; /**< Current touch Y coordinate */
+	uint32_t touch_count; /**< Total touch press count */
+	size_t touch_hist_len; /**< Touch history buffer length */
+	struct touch_event_rec touch_hist[TOUCH_HISTORY_MAX]; /**< Touch event history */
 };
 
 /**

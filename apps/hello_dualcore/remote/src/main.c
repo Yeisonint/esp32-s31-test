@@ -6,6 +6,10 @@
 #include <stdio.h>
 #include <zephyr/kernel.h>
 
+/**
+ * @brief LP core entry point.
+ * @return 0 on exit.
+ */
 int main(void)
 {
 	uint32_t count = 0;

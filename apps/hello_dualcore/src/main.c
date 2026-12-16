@@ -8,6 +8,10 @@
 #include <zephyr/device.h>
 #include <zephyr/drivers/gpio.h>
 
+/**
+ * @brief HP core entry point.
+ * @return 0 on exit.
+ */
 int main(void)
 {
 	const struct device *spi_dev = DEVICE_DT_GET(DT_NODELABEL(spi2));

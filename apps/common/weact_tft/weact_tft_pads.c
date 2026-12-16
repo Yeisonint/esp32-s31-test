@@ -46,6 +46,10 @@ BUILD_ASSERT(CONFIG_DISPLAY_INIT_PRIORITY > WEACT_TFT_PADS_INIT_PRIORITY,
 	     "TFT pad fix must run before the ILI9341 init sequence");
 #endif
 
+/**
+ * @brief Initialize WeAct TFT pad drive strengths.
+ * @return 0 on success.
+ */
 static int weact_tft_pads_init(void)
 {
 	gpio_ll_set_drive_capability(NULL, WEACT_TFT_SCLK_GPIO, GPIO_DRIVE_CAP_0);

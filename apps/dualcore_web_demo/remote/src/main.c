@@ -9,15 +9,11 @@
 static volatile bool hp_ping_seen;
 
 /**
- * @brief Handle incoming mailbox notification from the HP core.
- *
- * Sets an internal flag so the LP core loop can immediately acknowledge
- * HP-initiated IPC checks alongside its periodic heartbeat.
- *
- * @param dev Mailbox device instance.
- * @param channel_id Triggered mailbox RX channel identifier.
- * @param user_data Unused user context pointer.
- * @param data Optional mailbox payload (unused for doorbell signals).
+ * @brief Handle incoming mailbox notification from HP core.
+ * @param dev Mailbox device pointer.
+ * @param channel_id Mailbox channel ID.
+ * @param user_data User data pointer.
+ * @param data Mailbox message pointer.
  */
 static void lp_rx_callback(const struct device *dev,
 			   mbox_channel_id_t channel_id,
@@ -33,12 +29,8 @@ static void lp_rx_callback(const struct device *dev,
 }
 
 /**
- * @brief LP core entry point for dual-core mailbox heartbeat offload.
- *
- * Configures RX/TX channels on &mbox0, sends a 1 Hz heartbeat signal to the
- * HP core, and immediately replies when the HP core rings the RX doorbell.
- *
- * @return 0 on clean exit (never returns under normal operation).
+ * @brief LP core entry point.
+ * @return 0 on exit.
  */
 int main(void)
 {

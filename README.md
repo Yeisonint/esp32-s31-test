@@ -19,6 +19,8 @@ esp32-s31-test/
 │   ├── dualcore_web_demo/ # Dual-core LVGL + XPT2046 touch + web portal, docs & zperf iperf3
 │   └── hello_dualcore/    # Dual-core sysbuild starter (HP + LP) with display overlay
 ├── hardware/           # Board/display docs, full pinouts, and reference images
+├── patches/
+│   └── zephyr/         # Local Zephyr patches applied automatically during builds
 ├── scripts/
 │   ├── setup.sh        # Initializes .venv, .west, modules, blobs, and Python deps
 │   ├── build.sh        # Builds an app for hpcore, lpcore, or both cores
@@ -83,7 +85,7 @@ pip install \
 
 ## Building with `scripts/build.sh`
 
-`scripts/build.sh` automatically uses `.venv` and unsets `ZEPHYR_BASE` to prevent conflicts with other workspaces. It accepts:
+`scripts/build.sh` automatically uses `.venv` and unsets `ZEPHYR_BASE` to prevent conflicts with other workspaces. Any `patches/zephyr/*.patch` files are applied to `zephyr/` for the duration of the build and cleanly reverted on exit so the vendored `zephyr/` tree stays unmodified. It accepts:
 - A **folder name under `apps/`** (e.g., `dualcore_web_demo`).
 - A **relative path** to a Zephyr application.
 - An **absolute path** (e.g., `/home/user/projects/my_app`).

@@ -85,14 +85,14 @@ west blobs fetch hal_espressif
 
 PATCH_DIR="${ROOT_DIR}/patches/zephyr"
 if [[ -d "${PATCH_DIR}" ]]; then
-    echo "[4b/5] Applying local Zephyr patches..."
+    echo "[4b/5] Verifying local Zephyr patches (applied automatically during scripts/build.sh)..."
     for p in "${PATCH_DIR}"/*.patch; do
         [[ -e "${p}" ]] || continue
         if git -C "${ROOT_DIR}/zephyr" apply --reverse --check "${p}" >/dev/null 2>&1; then
             echo "  - already applied: $(basename "${p}")"
         else
-            git -C "${ROOT_DIR}/zephyr" apply "${p}"
-            echo "  - applied: $(basename "${p}")"
+            git -C "${ROOT_DIR}/zephyr" apply --check "${p}"
+            echo "  - verified clean apply: $(basename "${p}")"
         fi
     done
 fi

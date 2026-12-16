@@ -26,7 +26,7 @@ A skill is a folder `.agents/skills/<name>/` with a `SKILL.md` (instructions) an
 |---|---|---|---|
 | fw-build | Build an app in `apps/` for HP, LP, or both cores via `scripts/build.sh` | small | no |
 | fw-flash | Flash a built ESP32-S31 image via `scripts/flash.sh` and monitor UART | small | flash on request |
-| fw-docs | Offline Sphinx RTD site + Doxygen API + single-file HTML / C embed header (`build/docs/html`) | small | no |
+| fw-docs | Offline Sphinx site + App/File API Reference + Type Glossary + standalone/embedded HTML (`build/docs/html`) | small | no |
 | fw-embedded | Knowledge: ESP32-S31 RISC-V HP/LP cores, D-cache, AXI GDMA, PSRAM, GPIOs, USB-Serial/JTAG | medium | no |
 | fw-zephyr | Knowledge: Zephyr DTS overlays, Kconfig, Sysbuild, LVGL v9, net_mgmt, built-in shells | medium | no |
 | fw-linker | Knowledge: ESP32-S31 memory regions, `.map` analysis, PSRAM `.bss` relocation | medium | no |
@@ -66,4 +66,4 @@ Only run hardware writes when explicitly requested by the user. Options: `-a|--a
 .agents/skills/fw-docs/scripts/fw_docs.sh --no-build --standalone    # skip ELF/MAP inspection if unbuilt
 .agents/skills/fw-docs/scripts/fw_docs.sh --serve 8000               # localhost preview after build
 ```
-Output: `build/docs/html/index.html` and `build/docs/html/esp32_s31_docs_<version>_standalone.html`. Log: `~/.cache/build-logs/fw-docs.log`.
+Output: `build/docs/html/index.html` and `build/docs/html/esp32_s31_docs_<version>_standalone.html` (5 pages: Project Guide, Hardware Reference, Applications & Memory, App/File API Reference with clickable source viewer, and Type Glossary with bidirectional links; unified dark navy/cyan Web Console theme and `/` return link). Log: `~/.cache/build-logs/fw-docs.log`.
