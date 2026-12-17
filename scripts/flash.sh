@@ -146,7 +146,9 @@ export PATH="${VENV_BIN}:${PATH}"
 unset ZEPHYR_BASE
 
 if [[ ${MONITOR_ONLY} -eq 0 ]]; then
-    FLASH_BASE_CMD=(west flash -d "${BUILD_DIR}")
+    # Flash exactly what build.sh produced: a rebuild here would run without the
+    # temporary patches/zephyr/*.patch and fail or silently drop them.
+    FLASH_BASE_CMD=(west flash -d "${BUILD_DIR}" --no-rebuild)
     if [[ -n "${PORT}" ]]; then
         FLASH_BASE_CMD+=(--esp-device "${PORT}")
     fi

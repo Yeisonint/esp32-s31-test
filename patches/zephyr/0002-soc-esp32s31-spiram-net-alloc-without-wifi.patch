@@ -1,0 +1,41 @@
+diff -ruN a/soc/espressif/common/Kconfig.spiram b/soc/espressif/common/Kconfig.spiram
+--- a/soc/espressif/common/Kconfig.spiram	2026-12-16 23:18:40.151256658 -0500
++++ b/soc/espressif/common/Kconfig.spiram	2026-12-16 23:18:40.159920063 -0500
+@@ -29,6 +29,16 @@
+ 	help
+ 	  Specify size of SPIRAM heap.
+ 
++config SOC_FAMILY_ESPRESSIF_SPIRAM_NET_ALLOC
++	bool "Place network stack .noinit memory in SPIRAM"
++	depends on NETWORKING
++	help
++	  Place the .noinit sections of the IP stack, Ethernet L2 and core
++	  network libraries (net_buf pools, net_pkt slabs and network thread
++	  stacks) in PSRAM without requiring the Wi-Fi driver, the same way
++	  ESP32_WIFI_NET_ALLOC_SPIRAM does for Wi-Fi builds. Ethernet DMA
++	  descriptors and buffers stay in internal SRAM.
++
+ config SOC_FAMILY_ESPRESSIF_SPIRAM_MEMTEST
+ 	bool "Run memory test on SPI RAM initialization"
+ 	help
+diff -ruN a/soc/espressif/esp32s31/default.ld b/soc/espressif/esp32s31/default.ld
+--- a/soc/espressif/esp32s31/default.ld	2026-12-16 23:18:40.150246400 -0500
++++ b/soc/espressif/esp32s31/default.ld	2026-12-16 23:18:40.159796641 -0500
+@@ -834,7 +834,7 @@
+   .dram0.noinit (NOLOAD):
+   {
+     . = ALIGN(4);
+-#ifdef CONFIG_ESP32_WIFI_NET_ALLOC_SPIRAM
++#if defined(CONFIG_ESP32_WIFI_NET_ALLOC_SPIRAM) || defined(CONFIG_SOC_FAMILY_ESPRESSIF_SPIRAM_NET_ALLOC)
+     *(EXCLUDE_FILE(
+       *libdrivers__wifi.a:*
+       *libsubsys__net__l2__ethernet.a:*
+@@ -1142,7 +1142,7 @@
+     _ext_ram_start = ABSOLUTE(.);
+     _ext_ram_noinit_start = ABSOLUTE(.);
+ 
+-#ifdef CONFIG_ESP32_WIFI_NET_ALLOC_SPIRAM
++#if defined(CONFIG_ESP32_WIFI_NET_ALLOC_SPIRAM) || defined(CONFIG_SOC_FAMILY_ESPRESSIF_SPIRAM_NET_ALLOC)
+     *libdrivers__wifi.a:(.noinit .noinit.*)
+     *libsubsys__net__l2__ethernet.a:(.noinit .noinit.*)
+     *libsubsys__net__lib__config.a:(.noinit .noinit.*)
