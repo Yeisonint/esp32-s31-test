@@ -17,3 +17,8 @@ target_sources(app PRIVATE
 # Generated artifacts (fw-docs embed header) live outside src/ so agents and
 # code graphs do not index them.
 target_include_directories(app PRIVATE generated)
+
+# Portal page: gzip at build time into the build tree, embedded by web_server.c.
+set(gen_dir ${ZEPHYR_BINARY_DIR}/include/generated/web)
+generate_inc_file_for_target(app ${CMAKE_CURRENT_SOURCE_DIR}/web/index.html
+			     ${gen_dir}/index.html.gz.inc --gzip)

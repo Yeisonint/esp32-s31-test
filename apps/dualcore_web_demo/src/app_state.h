@@ -13,8 +13,7 @@
 
 #define TFT_WIDTH            240U
 #define TFT_HEIGHT           320U
-#define TFT_SHADOW_FB_BYTES  (TFT_WIDTH * TFT_HEIGHT * 2U)
-#define TOUCH_HISTORY_MAX    10U
+#define TOUCH_HISTORY_MAX    32U
 #define TFT_MSG_MAX_LEN      96U
 #define OLED_LINE_MAX_LEN    24U
 #define OLED_MAX_LINES       3U
@@ -139,6 +138,8 @@ struct app_status_snapshot {
 	uint32_t fft_peak_hz; /**< Dominant FFT bin frequency in Hz */
 	int16_t fft_db; /**< RMS audio level in tenths of dBFS */
 	uint32_t fft_us; /**< Last 512-point FFT computation time in microseconds */
+	uint16_t pitch_hz; /**< Estimated voice fundamental (YIN) in Hz, 0 when unvoiced */
+	uint32_t pitch_us; /**< Last pitch estimation time in microseconds */
 
 	bool bt_ready; /**< True when Bluetooth controller and host initialized */
 	bool bt_classic_supported; /**< True when BR/EDR Classic + A2DP Source is enabled */
@@ -188,13 +189,6 @@ void app_reset_oled(void);
  * @return 0 if scheduled, negative errno if gateway is unavailable.
  */
 int app_trigger_ping(void);
-
-/**
- * @brief Access the PSRAM-backed RGB565X shadow framebuffer mirroring the ILI9341 display.
- * @param[out] size_bytes Total framebuffer byte count (153600 bytes).
- * @return Pointer to the shadow framebuffer in PSRAM.
- */
-const uint8_t *app_get_tft_shadow_fb(size_t *size_bytes);
 
 /**
  * @brief Mark UI state dirty so TFT and OLED refresh on the next loop tick.

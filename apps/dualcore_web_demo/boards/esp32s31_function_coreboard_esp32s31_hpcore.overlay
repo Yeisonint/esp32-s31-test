@@ -142,8 +142,9 @@
 		min-y = <200>;
 		max-x = <3900>;
 		max-y = <3900>;
-		z-threshold = <100>;
-		reads = <4>;
+		/* Light-pressure samples (pen landing/lifting) read far off the real point. */
+		z-threshold = <500>;
+		reads = <8>;
 	};
 };
 

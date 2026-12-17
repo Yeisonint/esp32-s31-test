@@ -42,6 +42,8 @@ struct audio_dsp_status {
 	uint32_t fft_peak_hz; /**< Dominant FFT frequency in Hz */
 	int16_t fft_db; /**< RMS audio level in tenths of dBFS */
 	uint32_t fft_us; /**< Last FFT computation time in microseconds */
+	uint16_t pitch_hz; /**< Estimated voice fundamental (YIN) in Hz, 0 when unvoiced */
+	uint32_t pitch_us; /**< Last pitch estimation time in microseconds */
 };
 
 /**

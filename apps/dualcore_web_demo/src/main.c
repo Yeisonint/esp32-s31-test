@@ -4,6 +4,7 @@
  */
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <zephyr/kernel.h>
 #include <zephyr/sys/printk.h>
@@ -59,9 +60,6 @@ static struct display_capabilities oled_cap;
 
 static uint8_t __attribute__((section(".ext_ram.bss"))) oled_lv_buf[OLED_WIDTH * OLED_HEIGHT * 2];
 static uint8_t __attribute__((section(".ext_ram.bss"))) oled_fb[OLED_WIDTH * (OLED_HEIGHT / 8)];
-
-/* PSRAM-backed RGB565X shadow framebuffer mirrored to /api/screen.rgb565 */
-static uint8_t __attribute__((section(".ext_ram.bss"))) tft_shadow_fb[TFT_SHADOW_FB_BYTES];
 
 static K_MUTEX_DEFINE(state_lock);
 
@@ -119,9 +117,21 @@ static int32_t touch_y_cur;
 static int32_t touch_x_pending;
 static int32_t touch_y_pending;
 static uint32_t touch_total_count;
-static struct touch_event_rec touch_hist[TOUCH_HISTORY_MAX];
+static struct touch_event_rec __attribute__((section(".ext_ram.bss"))) touch_hist[TOUCH_HISTORY_MAX];
 static size_t touch_hist_count;
 static size_t touch_hist_head;
+static int32_t touch_last_rec_x;
+static int32_t touch_last_rec_y;
+static int64_t touch_last_rec_ms;
+static bool touch_cand_valid;
+static int32_t touch_cand_x;
+static int32_t touch_cand_y;
+
+/* XPT2046 sample filter (see touch_filter_sample()). */
+#define TOUCH_CONFIRM_PX   20
+#define TOUCH_JUMP_PX      48
+#define TOUCH_MOVE_MIN_PX  3
+#define TOUCH_MOVE_MIN_MS  40
 
 /**
  * @brief Convert PHY link speed enum to display string.
@@ -144,28 +154,17 @@ static uint8_t tft_draw_buf[TFT_WIDTH * 8U * 2U] __aligned(64);
 BUILD_ASSERT(sizeof(tft_draw_buf) <= 4092U, "TFT draw buffer must fit one SPI DMA descriptor");
 
 /**
- * @brief Copy flushed LVGL regions into the PSRAM shadow framebuffer and write to ILI9341.
+ * @brief Write a flushed LVGL region to the ILI9341.
  *
  * @param disp LVGL display pointer.
  * @param area Dirty rectangle being flushed.
  * @param px_map Pixel buffer formatted as RGB565_SWAPPED (RGB565X).
  */
-static void tft_mirror_flush_cb(lv_display_t *disp, const lv_area_t *area, uint8_t *px_map)
+static void tft_flush_cb(lv_display_t *disp, const lv_area_t *area, uint8_t *px_map)
 {
 	uint16_t w = (uint16_t)lv_area_get_width(area);
 	uint16_t h = (uint16_t)lv_area_get_height(area);
 	uint32_t pitch_px = ROUND_UP(w * 2U, LV_DRAW_BUF_STRIDE_ALIGN) / 2U;
-
-	if (area->x1 >= 0 && area->y1 >= 0 &&
-	    (uint32_t)(area->x1 + w) <= TFT_WIDTH &&
-	    (uint32_t)(area->y1 + h) <= TFT_HEIGHT) {
-		for (uint16_t row = 0; row < h; row++) {
-			size_t dst_off = (((size_t)area->y1 + row) * TFT_WIDTH + (size_t)area->x1) * 2U;
-			const uint8_t *src_row = px_map + ((size_t)row * pitch_px * 2U);
-
-			memcpy(&tft_shadow_fb[dst_off], src_row, (size_t)w * 2U);
-		}
-	}
 
 	struct display_buffer_descriptor desc = {
 		.buf_size = (uint32_t)(w * 2U * h),
@@ -271,6 +270,99 @@ static void lp_mbox_cb(const struct device *dev,
 }
 
 /**
+ * @brief Append a touch record to the history ring (caller holds state_lock).
+ *
+ * @param x Touch X coordinate.
+ * @param y Touch Y coordinate.
+ * @param pressed True while the panel is touched.
+ */
+static void touch_hist_push(int32_t x, int32_t y, bool pressed)
+{
+	int64_t now = k_uptime_get();
+
+	touch_hist[touch_hist_head] = (struct touch_event_rec){
+		.x = x,
+		.y = y,
+		.pressed = pressed,
+		.uptime_ms = now,
+	};
+	touch_hist_head = (touch_hist_head + 1U) % TOUCH_HISTORY_MAX;
+	if (touch_hist_count < TOUCH_HISTORY_MAX) {
+		touch_hist_count++;
+	}
+	touch_last_rec_x = x;
+	touch_last_rec_y = y;
+	touch_last_rec_ms = now;
+}
+
+/**
+ * @brief Manhattan distance between two touch points.
+ *
+ * @param ax First point X.
+ * @param ay First point Y.
+ * @param bx Second point X.
+ * @param by Second point Y.
+ * @return |ax - bx| + |ay - by| in pixels.
+ */
+static int32_t touch_dist(int32_t ax, int32_t ay, int32_t bx, int32_t by)
+{
+	return abs(ax - bx) + abs(ay - by);
+}
+
+/**
+ * @brief Filter one XPT2046 sample and publish it when it is trustworthy.
+ *
+ * The driver reports X, Y and BTN_TOUCH=1 for every sample while the pen is down and
+ * BTN_TOUCH=0 once on release. Samples taken while the pen lands or lifts have low
+ * pressure and land far from the real point, so:
+ * - a press is accepted only after two consecutive samples agree (TOUCH_CONFIRM_PX);
+ * - while pressed, a single sample that jumps more than TOUCH_JUMP_PX is dropped unless
+ *   the next sample confirms the new position.
+ * History records are appended on press, on release, and on moves of at least
+ * TOUCH_MOVE_MIN_PX spaced TOUCH_MOVE_MIN_MS apart. Caller holds state_lock.
+ *
+ * @param x Sample X coordinate.
+ * @param y Sample Y coordinate.
+ * @return True when the published touch state changed.
+ */
+static bool touch_filter_sample(int32_t x, int32_t y)
+{
+	bool confirmed = touch_cand_valid &&
+			 touch_dist(x, y, touch_cand_x, touch_cand_y) <= TOUCH_CONFIRM_PX;
+
+	if (!touch_pressed_cur) {
+		if (!confirmed) {
+			touch_cand_valid = true;
+			touch_cand_x = x;
+			touch_cand_y = y;
+			return false;
+		}
+		touch_cand_valid = false;
+		touch_pressed_cur = true;
+		touch_x_cur = x;
+		touch_y_cur = y;
+		touch_total_count++;
+		touch_hist_push(x, y, true);
+		return true;
+	}
+
+	if (touch_dist(x, y, touch_x_cur, touch_y_cur) > TOUCH_JUMP_PX && !confirmed) {
+		touch_cand_valid = true;
+		touch_cand_x = x;
+		touch_cand_y = y;
+		return false;
+	}
+	touch_cand_valid = false;
+	touch_x_cur = x;
+	touch_y_cur = y;
+	if (touch_dist(x, y, touch_last_rec_x, touch_last_rec_y) >= TOUCH_MOVE_MIN_PX &&
+	    k_uptime_get() - touch_last_rec_ms >= TOUCH_MOVE_MIN_MS) {
+		touch_hist_push(x, y, true);
+	}
+	return true;
+}
+
+/**
  * @brief Zephyr input subsystem callback recording XPT2046 touch coordinates and presses.
  *
  * @param evt Input event delivered by the xptek,xpt2046 driver.
@@ -278,6 +370,11 @@ static void lp_mbox_cb(const struct device *dev,
  */
 static void touch_input_cb(struct input_event *evt, void *user_data)
 {
+	bool publish = false;
+	int32_t x;
+	int32_t y;
+	bool down;
+
 	ARG_UNUSED(user_data);
 
 	if (evt->type == INPUT_EV_ABS) {
@@ -285,31 +382,32 @@ static void touch_input_cb(struct input_event *evt, void *user_data)
 			touch_x_pending = CLAMP(evt->value, 0, (int32_t)TFT_WIDTH - 1);
 		} else if (evt->code == INPUT_ABS_Y) {
 			touch_y_pending = CLAMP(evt->value, 0, (int32_t)TFT_HEIGHT - 1);
-			tft_ui_set_touch_sample(touch_x_pending, touch_y_pending, touch_pressed_cur);
 		}
-	} else if (evt->type == INPUT_EV_KEY && evt->code == INPUT_BTN_TOUCH) {
-		bool down = (evt->value != 0);
+		return;
+	}
+	if (evt->type != INPUT_EV_KEY || evt->code != INPUT_BTN_TOUCH) {
+		return;
+	}
 
-		k_mutex_lock(&state_lock, K_FOREVER);
-		touch_pressed_cur = down;
-		touch_x_cur = touch_x_pending;
-		touch_y_cur = touch_y_pending;
-		if (down) {
-			touch_total_count++;
+	k_mutex_lock(&state_lock, K_FOREVER);
+	if (evt->value != 0) {
+		publish = touch_filter_sample(touch_x_pending, touch_y_pending);
+	} else {
+		/* Release: drop any unconfirmed sample, keep the last accepted point. */
+		touch_cand_valid = false;
+		if (touch_pressed_cur) {
+			touch_pressed_cur = false;
+			touch_hist_push(touch_x_cur, touch_y_cur, false);
+			publish = true;
 		}
-		touch_hist[touch_hist_head] = (struct touch_event_rec){
-			.x = touch_x_cur,
-			.y = touch_y_cur,
-			.pressed = down,
-			.uptime_ms = k_uptime_get(),
-		};
-		touch_hist_head = (touch_hist_head + 1U) % TOUCH_HISTORY_MAX;
-		if (touch_hist_count < TOUCH_HISTORY_MAX) {
-			touch_hist_count++;
-		}
-		k_mutex_unlock(&state_lock);
+	}
+	x = touch_x_cur;
+	y = touch_y_cur;
+	down = touch_pressed_cur;
+	k_mutex_unlock(&state_lock);
 
-		tft_ui_set_touch_sample(touch_x_cur, touch_y_cur, down);
+	if (publish) {
+		tft_ui_set_touch_sample(x, y, down);
 		touch_ui_dirty = true;
 	}
 }
@@ -560,6 +658,8 @@ void app_get_status_snapshot(struct app_status_snapshot *out)
 	out->fft_peak_hz = aud.fft_peak_hz;
 	out->fft_db = aud.fft_db;
 	out->fft_us = aud.fft_us;
+	out->pitch_hz = aud.pitch_hz;
+	out->pitch_us = aud.pitch_us;
 
 	bt_audio_get_status(out);
 
@@ -636,14 +736,6 @@ int app_trigger_ping(void)
 	}
 	ping_requested = true;
 	return 0;
-}
-
-const uint8_t *app_get_tft_shadow_fb(size_t *size_bytes)
-{
-	if (size_bytes != NULL) {
-		*size_bytes = sizeof(tft_shadow_fb);
-	}
-	return tft_shadow_fb;
 }
 
 #ifdef CONFIG_NET_ZPERF
@@ -723,7 +815,7 @@ int main(void)
 	lv_display_t *oled_disp = NULL;
 
 	if (tft_disp != NULL) {
-		lv_display_set_flush_cb(tft_disp, tft_mirror_flush_cb);
+		lv_display_set_flush_cb(tft_disp, tft_flush_cb);
 		lv_display_set_buffers(tft_disp, tft_draw_buf, NULL, sizeof(tft_draw_buf),
 				       LV_DISPLAY_RENDER_MODE_PARTIAL);
 	}

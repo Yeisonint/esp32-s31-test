@@ -89,6 +89,27 @@ static int16_t __attribute__((section(".ext_ram.bss"))) rec_pcm_buf[AUDIO_REC_MA
 static int16_t __attribute__((section(".ext_ram.bss"))) song_pcm_buf[AUDIO_SONG_MAX_SAMPLES];
 static int16_t __attribute__((section(".ext_ram.bss"))) stream_ring[AUDIO_STREAM_RING_LEN];
 static float __attribute__((section(".ext_ram.bss"))) fft_win[AUDIO_FFT_SIZE];
+
+#define PITCH_DECIM 4U
+#define PITCH_FS (AUDIO_SAMPLE_RATE_HZ / PITCH_DECIM)
+#define PITCH_MIN_HZ 60U
+#define PITCH_MAX_HZ 500U
+#define PITCH_TAU_MIN (PITCH_FS / PITCH_MAX_HZ)
+#define PITCH_TAU_MAX (PITCH_FS / PITCH_MIN_HZ)
+#define PITCH_WIN 512U
+#define PITCH_BUF_LEN 1024U
+#define PITCH_RUN_BLOCKS 4U
+#define PITCH_THRESHOLD 0.15f
+#define PITCH_MIN_DBFS -50.0f
+BUILD_ASSERT(PITCH_WIN + PITCH_TAU_MAX < PITCH_BUF_LEN, "YIN window exceeds pitch history");
+BUILD_ASSERT((PITCH_WIN % 4U) == 0U, "YIN inner loop is unrolled by 4");
+
+static float __attribute__((section(".ext_ram.bss"))) pitch_buf[PITCH_BUF_LEN];
+static float __attribute__((section(".ext_ram.bss"))) pitch_cmnd[PITCH_TAU_MAX + 1U];
+static uint32_t pitch_blocks;
+static float last_dbfs = -90.0f;
+static uint16_t pitch_hist[3];
+static uint16_t pitch_prev;
 static float __attribute__((section(".ext_ram.bss"))) fft_cos_tbl[AUDIO_FFT_SIZE / 2U];
 static float __attribute__((section(".ext_ram.bss"))) fft_sin_tbl[AUDIO_FFT_SIZE / 2U];
 static float __attribute__((section(".ext_ram.bss"))) fft_re[AUDIO_FFT_SIZE];
@@ -199,6 +220,7 @@ static void compute_fft_and_level(const int16_t *mono)
 	if (dbfs < -90.0f) {
 		dbfs = -90.0f;
 	}
+	last_dbfs = dbfs;
 
 	/* Bit-reversal permutation */
 	uint32_t j = 0U;
@@ -281,8 +303,24 @@ static void compute_fft_and_level(const int16_t *mono)
 
 	uint32_t dt_cyc = k_cycle_get_32() - t0;
 	uint32_t dt_us = (uint32_t)k_cyc_to_us_floor64(dt_cyc);
-	uint32_t peak_hz = (peak_mag > 0.05f) ?
-		((peak_bin * AUDIO_SAMPLE_RATE_HZ) / AUDIO_FFT_SIZE) : 0U;
+	uint32_t peak_hz = 0U;
+
+	if (peak_mag > 0.05f) {
+		/* Parabolic interpolation of the log magnitude around the peak bin */
+		uint32_t pb = CLAMP(peak_bin, 1U, (AUDIO_FFT_SIZE / 2U) - 1U);
+		float la = 20.0f * log10f(sqrtf(fft_re[pb - 1U] * fft_re[pb - 1U] +
+						fft_im[pb - 1U] * fft_im[pb - 1U]) + 1e-9f);
+		float lb = 20.0f * log10f(sqrtf(fft_re[pb] * fft_re[pb] +
+						fft_im[pb] * fft_im[pb]) + 1e-9f);
+		float lc = 20.0f * log10f(sqrtf(fft_re[pb + 1U] * fft_re[pb + 1U] +
+						fft_im[pb + 1U] * fft_im[pb + 1U]) + 1e-9f);
+		float den = la - 2.0f * lb + lc;
+		float delta = (den != 0.0f) ? (0.5f * (la - lc) / den) : 0.0f;
+
+		delta = CLAMP(delta, -0.5f, 0.5f);
+		peak_hz = (uint32_t)(((float)peak_bin + delta) *
+				     (float)AUDIO_SAMPLE_RATE_HZ / (float)AUDIO_FFT_SIZE + 0.5f);
+	}
 
 	last_fft_cycles = dt_cyc;
 
@@ -291,6 +329,143 @@ static void compute_fft_and_level(const int16_t *mono)
 	g_aud.fft_peak_hz = peak_hz;
 	g_aud.fft_db = (int16_t)(dbfs * 10.0f);
 	g_aud.fft_us = dt_us;
+	k_mutex_unlock(&audio_lock);
+}
+
+/**
+ * @brief Run YIN on the decimated history and return the fundamental frequency.
+ * @return Estimated F0 in Hz, or 0 when the block is unvoiced.
+ */
+static uint16_t pitch_yin(void)
+{
+	float run_sum = 0.0f;
+	uint32_t found = 0U;
+
+	if (last_dbfs < PITCH_MIN_DBFS) {
+		return 0U;
+	}
+
+	/* Compare the newest PITCH_WIN + PITCH_TAU_MAX samples (lowest latency). */
+	const float *a = pitch_buf + (PITCH_BUF_LEN - PITCH_WIN - PITCH_TAU_MAX);
+	uint32_t dip = 0U;
+
+	/*
+	 * d'(tau) only depends on smaller lags, so compute lags in order and stop one lag
+	 * after the first dip below the threshold stops falling (its local minimum).
+	 */
+	pitch_cmnd[0] = 1.0f;
+	for (uint32_t tau = 1U; tau <= PITCH_TAU_MAX; tau++) {
+		const float *b = a + tau;
+		/* Four partial sums break the FPU add dependency chain. */
+		float d0 = 0.0f;
+		float d1 = 0.0f;
+		float d2 = 0.0f;
+		float d3 = 0.0f;
+
+		for (uint32_t j = 0U; j < PITCH_WIN; j += 4U) {
+			float e0 = a[j] - b[j];
+			float e1 = a[j + 1U] - b[j + 1U];
+			float e2 = a[j + 2U] - b[j + 2U];
+			float e3 = a[j + 3U] - b[j + 3U];
+
+			d0 += e0 * e0;
+			d1 += e1 * e1;
+			d2 += e2 * e2;
+			d3 += e3 * e3;
+		}
+
+		float d = (d0 + d1) + (d2 + d3);
+
+		run_sum += d;
+		pitch_cmnd[tau] = (run_sum > 0.0f) ? ((d * (float)tau) / run_sum) : 1.0f;
+
+		if (dip != 0U) {
+			if (pitch_cmnd[tau] < pitch_cmnd[dip]) {
+				dip = tau;
+			} else {
+				found = dip;
+				break;
+			}
+		} else if (tau >= PITCH_TAU_MIN && pitch_cmnd[tau] < PITCH_THRESHOLD) {
+			dip = tau;
+		}
+	}
+	if (found == 0U) {
+		found = dip; /* dip still falling at PITCH_TAU_MAX, or 0 when unvoiced */
+	}
+	if (found == 0U) {
+		return 0U;
+	}
+
+	float t = (float)found;
+
+	if (found > 1U && found < PITCH_TAU_MAX) {
+		float y0 = pitch_cmnd[found - 1U];
+		float y1 = pitch_cmnd[found];
+		float y2 = pitch_cmnd[found + 1U];
+		float den = y0 - 2.0f * y1 + y2;
+
+		if (den > 1e-9f) {
+			t += CLAMP(0.5f * (y0 - y2) / den, -0.5f, 0.5f);
+		}
+	}
+
+	float f0 = (float)PITCH_FS / t;
+
+	return (uint16_t)(f0 + 0.5f);
+}
+
+/**
+ * @brief Feed one audio block to the pitch estimator and publish F0 periodically.
+ * @param mono Mono 48 kHz block of AUDIO_FFT_SIZE samples.
+ */
+static void pitch_feed(const int16_t *mono)
+{
+	const uint32_t n_out = AUDIO_FFT_SIZE / PITCH_DECIM;
+
+	memmove(pitch_buf, pitch_buf + n_out, (PITCH_BUF_LEN - n_out) * sizeof(float));
+	for (uint32_t i = 0U; i < n_out; i++) {
+		const int16_t *p = &mono[i * PITCH_DECIM];
+		float acc = (float)p[0] + (float)p[1] + (float)p[2] + (float)p[3];
+
+		pitch_buf[PITCH_BUF_LEN - n_out + i] = acc * (0.25f / 32768.0f);
+	}
+
+	if (++pitch_blocks < PITCH_RUN_BLOCKS) {
+		return;
+	}
+	pitch_blocks = 0U;
+
+	uint32_t t0 = k_cycle_get_32();
+	uint16_t f0 = pitch_yin();
+	uint32_t dt_us = (uint32_t)k_cyc_to_us_floor64(k_cycle_get_32() - t0);
+	uint16_t pub;
+
+	if (f0 == 0U) {
+		pitch_prev = 0U;
+		pub = 0U;
+	} else if (pitch_prev == 0U) {
+		pitch_hist[0] = f0;
+		pitch_hist[1] = f0;
+		pitch_hist[2] = f0;
+		pub = f0;
+		pitch_prev = f0;
+	} else {
+		pitch_hist[0] = pitch_hist[1];
+		pitch_hist[1] = pitch_hist[2];
+		pitch_hist[2] = f0;
+
+		uint16_t a = pitch_hist[0];
+		uint16_t b = pitch_hist[1];
+		uint16_t c = pitch_hist[2];
+
+		pub = MAX(MIN(a, b), MIN(MAX(a, b), c));
+		pitch_prev = pub;
+	}
+
+	k_mutex_lock(&audio_lock, K_FOREVER);
+	g_aud.pitch_hz = pub;
+	g_aud.pitch_us = dt_us;
 	k_mutex_unlock(&audio_lock);
 }
 
@@ -827,6 +1002,7 @@ static void audio_dsp_thread(void *p1, void *p2, void *p3)
 		const int16_t *fft_src = (!cur_rec && cur_play && cur_src != AUDIO_SRC_MIC) ?
 					 dsp_mono_tx : dsp_mono_rx;
 		compute_fft_and_level(fft_src);
+		pitch_feed(fft_src);
 
 		/* BT A2DP is unavailable on this port; keep output check guarded */
 		if (cur_play && (cur_out == AUDIO_OUT_BT || cur_out == AUDIO_OUT_BOTH) &&

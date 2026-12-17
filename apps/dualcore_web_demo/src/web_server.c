@@ -9,7 +9,6 @@
 #include "bt_audio.h"
 #include "docs_bundle.h"
 #include "led_ctrl.h"
-#include "web_ui.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -28,10 +27,17 @@
 #define WEB_STACK_SIZE   6144
 #define WEB_PRIORITY     6
 #define RECV_BUF_SIZE    2048
-#define JSON_BUF_SIZE    6144
+#define JSON_BUF_SIZE    8192
 #define PCM_CHUNK_BYTES  4096
 
 K_SEM_DEFINE(web_start_sem, 0, 1);
+
+/* Gzip-compressed portal page, generated at build time from web/index.html. */
+static const uint8_t index_html_gz[] = {
+#include "web/index.html.gz.inc"
+};
+
+static char index_etag[16];
 
 static char __attribute__((section(".ext_ram.bss"))) req_buf[RECV_BUF_SIZE];
 static char __attribute__((section(".ext_ram.bss"))) json_buf[JSON_BUF_SIZE];
@@ -87,7 +93,39 @@ static size_t json_escape(char *dst, size_t dst_len, const char *src)
 }
 
 /**
- * @brief Send HTTP response header and optional body over socket.
+ * @brief Send HTTP response header and optional body with an explicit Cache-Control value.
+ * @param sock Socket descriptor.
+ * @param status HTTP status line string.
+ * @param ctype Content-Type header string.
+ * @param extra_hdr Optional additional headers.
+ * @param cache_ctl Cache-Control value, or NULL for "no-store".
+ * @param body Response body buffer.
+ * @param body_len Response body length.
+ */
+static void send_http_response_cc(int sock, const char *status, const char *ctype,
+				  const char *extra_hdr, const char *cache_ctl,
+				  const void *body, size_t body_len)
+{
+	char hdr[320];
+	int hlen = snprintf(hdr, sizeof(hdr),
+			    "HTTP/1.1 %s\r\n"
+			    "Content-Type: %s\r\n"
+			    "Content-Length: %u\r\n"
+			    "%s"
+			    "Cache-Control: %s\r\n"
+			    "Connection: close\r\n\r\n",
+			    status, ctype, (unsigned int)body_len,
+			    extra_hdr ? extra_hdr : "",
+			    cache_ctl ? cache_ctl : "no-store");
+
+	if (hlen > 0 && hlen < (int)sizeof(hdr) &&
+	    send_all(sock, hdr, (size_t)hlen) == 0 && body_len > 0U && body != NULL) {
+		(void)send_all(sock, body, body_len);
+	}
+}
+
+/**
+ * @brief Send HTTP response header and optional body over socket (Cache-Control: no-store).
  * @param sock Socket descriptor.
  * @param status HTTP status line string.
  * @param ctype Content-Type header string.
@@ -98,20 +136,54 @@ static size_t json_escape(char *dst, size_t dst_len, const char *src)
 static void send_http_response(int sock, const char *status, const char *ctype,
 			       const char *extra_hdr, const void *body, size_t body_len)
 {
-	char hdr[320];
-	int hlen = snprintf(hdr, sizeof(hdr),
-			    "HTTP/1.1 %s\r\n"
-			    "Content-Type: %s\r\n"
-			    "Content-Length: %u\r\n"
-			    "%s"
-			    "Cache-Control: no-store\r\n"
-			    "Connection: close\r\n\r\n",
-			    status, ctype, (unsigned int)body_len,
-			    extra_hdr ? extra_hdr : "");
+	send_http_response_cc(sock, status, ctype, extra_hdr, NULL, body, body_len);
+}
 
-	if (hlen > 0 && send_all(sock, hdr, (size_t)hlen) == 0 && body_len > 0U && body != NULL) {
-		(void)send_all(sock, body, body_len);
+/**
+ * @brief Compute the FNV-1a 32-bit ETag of the embedded gzip page.
+ */
+static void index_etag_init(void)
+{
+	uint32_t h = 2166136261U;
+
+	for (size_t i = 0; i < sizeof(index_html_gz); i++) {
+		h ^= index_html_gz[i];
+		h *= 16777619U;
 	}
+	snprintf(index_etag, sizeof(index_etag), "\"%08x\"", (unsigned int)h);
+}
+
+/**
+ * @brief Check whether the request carries an If-None-Match header matching the page ETag.
+ * @param hdrs Request header block (NUL-terminated up to the header end).
+ * @param hdr_len Header block length in bytes.
+ * @return True when the client copy is current.
+ */
+static bool request_etag_matches(const char *hdrs, int hdr_len)
+{
+	const char *p = hdrs;
+	const char *end = hdrs + hdr_len;
+
+	while (p < end) {
+		const char *eol = memchr(p, '\n', (size_t)(end - p));
+		size_t len = (eol != NULL) ? (size_t)(eol - p) : (size_t)(end - p);
+
+		if (len > 14U && strncasecmp(p, "If-None-Match:", 14) == 0) {
+			size_t tag_len = strlen(index_etag);
+
+			for (size_t i = 14U; i + tag_len <= len; i++) {
+				if (memcmp(p + i, index_etag, tag_len) == 0) {
+					return true;
+				}
+			}
+			return false;
+		}
+		if (eol == NULL) {
+			break;
+		}
+		p = eol + 1;
+	}
+	return false;
 }
 
 static int hex_nibble(char c)
@@ -228,7 +300,8 @@ static void handle_status_json(int sock)
 		"\"rec_samples\":%u,\"rec_max_samples\":%u,"
 		"\"song_samples\":%u,\"song_max_samples\":%u,\"song_pos\":%u,\"song_name\":\"%s\","
 		"\"stream_buffered_ms\":%u,\"audio_rx_err\":%u,\"audio_tx_err\":%u,"
-		"\"fft_peak_hz\":%u,\"fft_db\":%d,\"fft_us\":%u,"
+		"\"fft_peak_hz\":%u,\"pitch_hz\":%u,\"pitch_us\":%u,"
+		"\"fft_db\":%d,\"fft_us\":%u,"
 		"\"bt_ready\":%s,\"bt_classic_supported\":%s,\"bt_scanning\":%s,"
 		"\"bt_connected\":%s,\"bt_a2dp_streaming\":%s,"
 		"\"bt_rx_pkts\":%u,\"bt_rx_bytes\":%u,"
@@ -261,7 +334,8 @@ static void handle_status_json(int sock)
 		ws_snap.rec_samples, ws_snap.rec_max_samples,
 		ws_snap.song_samples, ws_snap.song_max_samples, ws_snap.song_pos, esc_song,
 		ws_snap.stream_buffered_ms, ws_snap.audio_rx_err, ws_snap.audio_tx_err,
-		ws_snap.fft_peak_hz, (int)ws_snap.fft_db, ws_snap.fft_us,
+		ws_snap.fft_peak_hz, (unsigned int)ws_snap.pitch_hz, ws_snap.pitch_us,
+		(int)ws_snap.fft_db, ws_snap.fft_us,
 		ws_snap.bt_ready ? "true" : "false",
 		ws_snap.bt_classic_supported ? "true" : "false",
 		ws_snap.bt_scanning ? "true" : "false",
@@ -623,8 +697,21 @@ static void handle_client(int client_sock)
 	params = (query[0] != '\0') ? query : body;
 
 	if (strcmp(method, "GET") == 0 && strcmp(path, "/") == 0) {
-		send_http_response(client_sock, "200 OK", "text/html; charset=utf-8", NULL,
-				   INDEX_HTML, sizeof(INDEX_HTML) - 1U);
+		char etag_hdr[64];
+
+		snprintf(etag_hdr, sizeof(etag_hdr), "ETag: %s\r\n", index_etag);
+		if (request_etag_matches(req_buf, hdr_end)) {
+			send_http_response_cc(client_sock, "304 Not Modified",
+					      "text/html; charset=utf-8", etag_hdr,
+					      "no-cache", NULL, 0U);
+		} else {
+			char gz_hdr[96];
+
+			snprintf(gz_hdr, sizeof(gz_hdr), "Content-Encoding: gzip\r\n%s", etag_hdr);
+			send_http_response_cc(client_sock, "200 OK", "text/html; charset=utf-8",
+					      gz_hdr, "no-cache", index_html_gz,
+					      sizeof(index_html_gz));
+		}
 	} else if (strcmp(method, "GET") == 0 &&
 		   (strcmp(path, "/docs") == 0 || strcmp(path, "/docs/") == 0)) {
 		send_http_response(client_sock, "200 OK", "text/html; charset=utf-8",
@@ -632,11 +719,6 @@ static void handle_client(int client_sock)
 				   embedded_docs_html_gz, embedded_docs_html_gz_len);
 	} else if (strcmp(method, "GET") == 0 && strcmp(path, "/api/status") == 0) {
 		handle_status_json(client_sock);
-	} else if (strcmp(method, "GET") == 0 && strcmp(path, "/api/screen.rgb565") == 0) {
-		size_t fb_len = 0U;
-		const uint8_t *fb = app_get_tft_shadow_fb(&fb_len);
-
-		send_http_response(client_sock, "200 OK", "application/octet-stream", NULL, fb, fb_len);
 	} else if (strcmp(method, "GET") == 0 && strcmp(path, "/api/audio/recording.wav") == 0) {
 		handle_wav_download(client_sock);
 	} else if (strcmp(method, "POST") == 0 && strcmp(path, "/api/tft/text") == 0) {
@@ -788,5 +870,6 @@ K_THREAD_DEFINE(dualcore_web_tid, WEB_STACK_SIZE, web_server_thread,
 
 void web_server_start(void)
 {
+	index_etag_init();
 	k_sem_give(&web_start_sem);
 }
