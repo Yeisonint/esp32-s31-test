@@ -18,6 +18,39 @@
 #define TFT_MSG_MAX_LEN      96U
 #define OLED_LINE_MAX_LEN    24U
 #define OLED_MAX_LINES       3U
+#define FFT_NUM_BINS         32U
+#define BT_SCAN_MAX_DEVS     16U
+#define SONG_NAME_MAX_LEN    48U
+
+/**
+ * @brief Active audio source routed into DSP/playback/BT pipeline.
+ */
+enum audio_source {
+	AUDIO_SRC_MIC = 0, /**< Live onboard ES8311 microphone */
+	AUDIO_SRC_REC = 1, /**< Recorded PSRAM microphone buffer */
+	AUDIO_SRC_SONG = 2, /**< Uploaded PCM song buffer in PSRAM */
+	AUDIO_SRC_STREAM = 3, /**< Live HTTP PCM stream ring buffer */
+};
+
+/**
+ * @brief Active audio output sink selection.
+ */
+enum audio_output {
+	AUDIO_OUT_SPEAKER = 0, /**< Onboard ES8311 + NS4150B speaker */
+	AUDIO_OUT_BT = 1, /**< Connected Bluetooth A2DP headphones */
+	AUDIO_OUT_BOTH = 2, /**< Both onboard speaker and Bluetooth A2DP */
+	AUDIO_OUT_OFF = 3, /**< Output muted/disabled (FFT/record still run) */
+};
+
+/**
+ * @brief Operating mode for the onboard WS2812 RGB LED.
+ */
+enum led_mode {
+	LED_MODE_OFF = 0, /**< LED off */
+	LED_MODE_SOLID = 1, /**< Solid user-selected RGB color */
+	LED_MODE_VU = 2, /**< Real-time audio dBFS VU meter */
+	LED_MODE_STATUS = 3, /**< System state indicator (REC/BT/ETH/DHCP) */
+};
 
 /**
  * @brief Single recorded XPT2046 touch event for web telemetry.
@@ -30,12 +63,35 @@ struct touch_event_rec {
 };
 
 /**
- * @brief Snapshot of dual-core, display, touch, and Ethernet state for the web console.
+ * @brief Discovered BLE or Classic BR/EDR device record.
+ */
+struct bt_dev_info {
+	char mac[18]; /**< Colon-separated BD address string */
+	char name[32]; /**< Advertised or EIR device name */
+	int8_t rssi; /**< Last observed RSSI in dBm */
+	bool is_classic; /**< True for BR/EDR Classic, false for BLE */
+	uint8_t addr_type; /**< BLE address type (0 for Classic) */
+};
+
+/**
+ * @brief Snapshot of dual-core, display, touch, audio, FFT, BT, LED, and telemetry state.
  */
 struct app_status_snapshot {
 	int64_t hp_uptime_ms; /**< HP core uptime in milliseconds */
 	uint32_t lp_heartbeats; /**< LP core heartbeat count */
 	int64_t lp_last_seen_ms; /**< LP core last seen timestamp */
+	uint32_t lp_uptime_s; /**< LP supervisor uptime in seconds */
+	uint32_t lp_wdt_timeouts; /**< HP watchdog timeout counter from LP supervisor */
+	bool lp_wdt_alert; /**< True while LP supervisor flags an HP timeout */
+	uint32_t boot_btn_count; /**< HP GPIO61 BOOT button press count */
+	bool smp_supported; /**< False on ESP32-S31 Zephyr (single HP core active) */
+	uint16_t cpu0_load_pct; /**< HP core 0 CPU load in tenths of percent */
+	uint16_t fps; /**< LVGL TFT frames per second */
+	uint32_t sram_used_bytes; /**< Internal SRAM statically/dynamically used */
+	uint32_t sram_total_bytes; /**< Total internal SRAM capacity */
+	uint32_t psram_used_bytes; /**< External PSRAM allocated/relocated bytes */
+	uint32_t psram_total_bytes; /**< Total external PSRAM size */
+
 	bool tft_ready; /**< TFT display readiness flag */
 	bool oled_ready; /**< OLED display readiness flag */
 	bool touch_ready; /**< Touch controller readiness flag */
@@ -57,49 +113,92 @@ struct app_status_snapshot {
 	int32_t touch_x; /**< Current touch X coordinate */
 	int32_t touch_y; /**< Current touch Y coordinate */
 	uint32_t touch_count; /**< Total touch press count */
-	size_t touch_hist_len; /**< Touch history buffer length */
-	struct touch_event_rec touch_hist[TOUCH_HISTORY_MAX]; /**< Touch event history */
+	size_t touch_hist_len; /**< Number of stored touch events */
+	struct touch_event_rec touch_hist[TOUCH_HISTORY_MAX]; /**< Ring buffer of touch events */
+
+	bool audio_ready; /**< True when ES8311 codec and I2S0 initialized cleanly */
+	bool audio_playing; /**< True while playback is active */
+	bool audio_paused; /**< True while playback is paused */
+	bool audio_recording; /**< True while recording mic PCM into PSRAM */
+	uint8_t audio_volume; /**< Output volume percentage (0..100) */
+	bool audio_muted; /**< Output mute state */
+	uint8_t audio_mic_gain; /**< Microphone gain percentage (0..100) */
+	enum audio_source audio_src; /**< Active audio source */
+	enum audio_output audio_out; /**< Active audio output target */
+	uint32_t rec_samples; /**< Recorded mono 48 kHz samples in PSRAM */
+	uint32_t rec_max_samples; /**< Maximum recording capacity in samples */
+	uint32_t song_samples; /**< Uploaded song mono 48 kHz samples in PSRAM */
+	uint32_t song_max_samples; /**< Maximum song buffer capacity in samples */
+	uint32_t song_pos; /**< Current playback sample index */
+	char song_name[SONG_NAME_MAX_LEN]; /**< Uploaded song filename */
+	uint32_t stream_buffered_ms; /**< Buffered HTTP stream duration in ms */
+	uint32_t audio_rx_err; /**< I2S RX error/overrun counter */
+	uint32_t audio_tx_err; /**< I2S TX error/underrun counter */
+
+	uint8_t fft_bins[FFT_NUM_BINS]; /**< Normalized 32-band FFT magnitudes (0..100) */
+	uint32_t fft_peak_hz; /**< Dominant FFT bin frequency in Hz */
+	int16_t fft_db; /**< RMS audio level in tenths of dBFS */
+	uint32_t fft_us; /**< Last 512-point FFT computation time in microseconds */
+
+	bool bt_ready; /**< True when Bluetooth controller and host initialized */
+	bool bt_classic_supported; /**< True when BR/EDR Classic + A2DP Source is enabled */
+	bool bt_scanning; /**< True while BLE/Classic discovery is running */
+	bool bt_connected; /**< True when an ACL link is active */
+	bool bt_a2dp_streaming; /**< True when A2DP SBC audio stream is active */
+	uint32_t bt_rx_pkts; /**< BLE GATT audio packets received from host */
+	uint32_t bt_rx_bytes; /**< BLE GATT PCM bytes received from host */
+	char bt_conn_name[32]; /**< Connected device name */
+	char bt_conn_mac[18]; /**< Connected device MAC address */
+	size_t bt_dev_count; /**< Number of discovered devices in list */
+	struct bt_dev_info bt_devs[BT_SCAN_MAX_DEVS]; /**< Discovered BLE/Classic devices */
+
+	bool led_ready; /**< True when WS2812 RMT strip device is ready */
+	enum led_mode led_mode; /**< Active WS2812 LED operating mode */
+	uint8_t led_r; /**< Solid mode red channel (0..255) */
+	uint8_t led_g; /**< Solid mode green channel (0..255) */
+	uint8_t led_b; /**< Solid mode blue channel (0..255) */
+	uint8_t led_brightness; /**< Global LED brightness percentage (0..100) */
 };
 
 /**
- * @brief Capture a thread-safe snapshot of application and network telemetry.
- *
+ * @brief Capture a thread-safe snapshot of application and telemetry state.
  * @param[out] out Destination snapshot structure populated under mutex lock.
  */
 void app_get_status_snapshot(struct app_status_snapshot *out);
 
 /**
  * @brief Update the dedicated text area on the ILI9341 TFT display.
- *
  * @param text Null-terminated ASCII message to display (empty clears the message).
  */
 void app_set_tft_message(const char *text);
 
 /**
  * @brief Switch the SSD1306 OLED into custom text mode and display up to 3 lines.
- *
  * @param text Newline-delimited text (up to 3 lines, 21 chars per line).
  */
 void app_set_oled_text(const char *text);
 
 /**
- * @brief Restore the SSD1306 OLED back to its default Hello World + Ethernet view.
+ * @brief Restore the SSD1306 OLED back to its default status view.
  */
 void app_reset_oled(void);
 
 /**
  * @brief Request an immediate ICMP echo request to the active IPv4 router gateway.
- *
- * @return 0 if scheduled or sent, negative errno if gateway is unavailable.
+ * @return 0 if scheduled, negative errno if gateway is unavailable.
  */
 int app_trigger_ping(void);
 
 /**
  * @brief Access the PSRAM-backed RGB565X shadow framebuffer mirroring the ILI9341 display.
- *
  * @param[out] size_bytes Total framebuffer byte count (153600 bytes).
  * @return Pointer to the shadow framebuffer in PSRAM.
  */
 const uint8_t *app_get_tft_shadow_fb(size_t *size_bytes);
+
+/**
+ * @brief Mark UI state dirty so TFT and OLED refresh on the next loop tick.
+ */
+void app_mark_ui_dirty(void);
 
 #endif /* DUALCORE_WEB_DEMO_APP_STATE_H_ */

@@ -19,11 +19,27 @@
 #include <zephyr/net/ethernet.h>
 #include <zephyr/net/icmp.h>
 #include <zephyr/net/phy.h>
+#include <zephyr/sys/cpu_load.h>
+#include <zephyr/sys/sys_heap.h>
+#ifdef CONFIG_NET_ZPERF
 #include <zephyr/net/zperf.h>
+#endif
 #include <lvgl.h>
 
 #include "app_state.h"
+#include "audio_dsp.h"
+#include "bt_audio.h"
+#include "ipc_shared.h"
+#include "led_ctrl.h"
+#include "tft_ui.h"
 #include "web_server.h"
+
+extern struct k_heap _system_heap;
+extern char _end[];
+extern char user_sram_org[];
+extern char user_sram_end[];
+extern char _ext_ram_start[];
+extern char _ext_ram_end[];
 
 #define OLED_WIDTH       128
 #define OLED_HEIGHT      32
@@ -46,16 +62,6 @@ static uint8_t __attribute__((section(".ext_ram.bss"))) oled_fb[OLED_WIDTH * (OL
 
 /* PSRAM-backed RGB565X shadow framebuffer mirrored to /api/screen.rgb565 */
 static uint8_t __attribute__((section(".ext_ram.bss"))) tft_shadow_fb[TFT_SHADOW_FB_BYTES];
-
-/* LVGL widgets */
-static lv_obj_t *tft_link_lbl;
-static lv_obj_t *tft_ip_lbl;
-static lv_obj_t *tft_lp_lbl;
-static lv_obj_t *tft_ping_lbl;
-static lv_obj_t *tft_msg_lbl;
-static lv_obj_t *tft_touch_lbl;
-static lv_obj_t *tft_touch_dot;
-static lv_obj_t *oled_line_lbls[OLED_MAX_LINES];
 
 static K_MUTEX_DEFINE(state_lock);
 
@@ -89,6 +95,19 @@ static uint16_t ping_seq;
 
 static uint32_t lp_heartbeat_count;
 static int64_t lp_last_seen_ms = -1;
+static uint32_t lp_uptime_s;
+static uint32_t lp_wdt_timeouts;
+static bool lp_wdt_alert;
+static uint32_t hp_keepalive_seq;
+
+static uint32_t boot_btn_count;
+static uint16_t cpu0_load_pct;
+static uint16_t lvgl_fps;
+static uint32_t lvgl_frame_cnt;
+static uint32_t sram_used_bytes;
+static uint32_t sram_total_bytes;
+static uint32_t psram_used_bytes;
+static uint32_t psram_total_bytes;
 
 static char tft_custom_msg[TFT_MSG_MAX_LEN] = "Web Console Ready (/docs)";
 static bool oled_custom_mode;
@@ -154,6 +173,9 @@ static void tft_mirror_flush_cb(lv_display_t *disp, const lv_area_t *area, uint8
 
 	if (tft_ok) {
 		(void)display_write(tft_dev, (uint16_t)area->x1, (uint16_t)area->y1, &desc, px_map);
+	}
+	if (!desc.frame_incomplete) {
+		lvgl_frame_cnt++;
 	}
 	lv_display_flush_ready(disp);
 }
@@ -222,7 +244,22 @@ static void lp_mbox_cb(const struct device *dev,
 	ARG_UNUSED(dev);
 	ARG_UNUSED(channel_id);
 	ARG_UNUSED(user_data);
-	ARG_UNUSED(data);
+
+	if (data != NULL && data->data != NULL &&
+	    data->size >= sizeof(struct lp_supervisor_msg)) {
+		const struct lp_supervisor_msg *msg =
+			(const struct lp_supervisor_msg *)data->data;
+
+		if (msg->magic == LP_IPC_MAGIC) {
+			lp_heartbeat_count = msg->lp_heartbeats;
+			lp_uptime_s = msg->lp_uptime_s;
+			lp_wdt_timeouts = msg->hp_wdt_timeouts;
+			lp_wdt_alert = (msg->hp_wdt_alert != 0U);
+			lp_last_seen_ms = k_uptime_get();
+			net_state_dirty = true;
+			return;
+		}
+	}
 
 	lp_heartbeat_count++;
 	lp_last_seen_ms = k_uptime_get();
@@ -244,6 +281,7 @@ static void touch_input_cb(struct input_event *evt, void *user_data)
 			touch_x_pending = CLAMP(evt->value, 0, (int32_t)TFT_WIDTH - 1);
 		} else if (evt->code == INPUT_ABS_Y) {
 			touch_y_pending = CLAMP(evt->value, 0, (int32_t)TFT_HEIGHT - 1);
+			tft_ui_set_touch_sample(touch_x_pending, touch_y_pending, touch_pressed_cur);
 		}
 	} else if (evt->type == INPUT_EV_KEY && evt->code == INPUT_BTN_TOUCH) {
 		bool down = (evt->value != 0);
@@ -267,11 +305,32 @@ static void touch_input_cb(struct input_event *evt, void *user_data)
 		}
 		k_mutex_unlock(&state_lock);
 
+		tft_ui_set_touch_sample(touch_x_cur, touch_y_cur, down);
 		touch_ui_dirty = true;
 	}
 }
 
 INPUT_CALLBACK_DEFINE(DEVICE_DT_GET(DT_NODELABEL(xpt2046)), touch_input_cb, NULL);
+
+/**
+ * @brief Zephyr input callback tracking HP GPIO61 BOOT button presses.
+ * @param evt Input key event from gpio_keys driver.
+ * @param user_data Unused context pointer.
+ */
+static void boot_key_cb(struct input_event *evt, void *user_data)
+{
+	ARG_UNUSED(user_data);
+
+	if (evt->type == INPUT_EV_KEY && evt->code == INPUT_KEY_0 && evt->value != 0) {
+		k_mutex_lock(&state_lock, K_FOREVER);
+		boot_btn_count++;
+		k_mutex_unlock(&state_lock);
+		ui_text_dirty = true;
+		printk("[BTN] BOOT (GPIO61) pressed #%u\n", boot_btn_count);
+	}
+}
+
+INPUT_CALLBACK_DEFINE(DEVICE_DT_GET(DT_PARENT(DT_ALIAS(sw0))), boot_key_cb, NULL);
 
 /**
  * @brief ICMPv4 echo reply handler tracking gateway ping success and RTT.
@@ -387,217 +446,35 @@ static void refresh_ipv4_state(struct net_if *iface)
 	}
 }
 
-/**
- * @brief Build main LVGL TFT graphical user interface.
- * @param tft_disp TFT display device pointer.
- */
-static void build_tft_ui(lv_display_t *tft_disp)
-{
-	lv_display_set_default(tft_disp);
-
-	lv_obj_t *scr = lv_screen_active();
-
-	lv_obj_set_style_bg_color(scr, lv_color_hex(0x0B1528), 0);
-	lv_obj_set_style_bg_opa(scr, LV_OPA_COVER, 0);
-
-	lv_obj_t *title = lv_label_create(scr);
-
-	lv_label_set_text(title, "Hello World!");
-	lv_obj_set_style_text_font(title, &lv_font_montserrat_28, 0);
-	lv_obj_set_style_text_color(title, lv_color_hex(0x00E5FF), 0);
-	lv_obj_align(title, LV_ALIGN_TOP_MID, 0, 12);
-
-	lv_obj_t *sub = lv_label_create(scr);
-
-	lv_label_set_text(sub, "ESP32-S31 Dual-Core + Web");
-	lv_obj_set_style_text_font(sub, &lv_font_montserrat_14, 0);
-	lv_obj_set_style_text_color(sub, lv_color_hex(0xA8C0E0), 0);
-	lv_obj_align(sub, LV_ALIGN_TOP_MID, 0, 46);
-
-	lv_obj_t *card = lv_obj_create(scr);
-
-	lv_obj_set_size(card, 220, 232);
-	lv_obj_align(card, LV_ALIGN_BOTTOM_MID, 0, -14);
-	lv_obj_set_style_bg_color(card, lv_color_hex(0x132440), 0);
-	lv_obj_set_style_border_color(card, lv_color_hex(0x2B4C7E), 0);
-	lv_obj_set_style_border_width(card, 2, 0);
-	lv_obj_set_style_radius(card, 10, 0);
-	lv_obj_set_style_pad_all(card, 10, 0);
-
-	tft_link_lbl = lv_label_create(card);
-	lv_label_set_text(tft_link_lbl, "Link: checking...");
-	lv_obj_set_style_text_font(tft_link_lbl, &lv_font_montserrat_14, 0);
-	lv_obj_set_style_text_color(tft_link_lbl, lv_color_hex(0xFFD166), 0);
-	lv_obj_align(tft_link_lbl, LV_ALIGN_TOP_LEFT, 0, 2);
-
-	tft_ip_lbl = lv_label_create(card);
-	lv_label_set_text(tft_ip_lbl, "IP: pending");
-	lv_obj_set_style_text_font(tft_ip_lbl, &lv_font_montserrat_14, 0);
-	lv_obj_set_style_text_color(tft_ip_lbl, lv_color_hex(0xE0ECFF), 0);
-	lv_obj_align(tft_ip_lbl, LV_ALIGN_TOP_LEFT, 0, 26);
-
-	tft_lp_lbl = lv_label_create(card);
-	lv_label_set_text(tft_lp_lbl, "LP Core: 0");
-	lv_obj_set_style_text_font(tft_lp_lbl, &lv_font_montserrat_14, 0);
-	lv_obj_set_style_text_color(tft_lp_lbl, lv_color_hex(0x7DD3FC), 0);
-	lv_obj_align(tft_lp_lbl, LV_ALIGN_TOP_LEFT, 0, 50);
-
-	tft_ping_lbl = lv_label_create(card);
-	lv_label_set_text(tft_ping_lbl, "Ping: waiting DHCP");
-	lv_obj_set_style_text_font(tft_ping_lbl, &lv_font_montserrat_14, 0);
-	lv_obj_set_style_text_color(tft_ping_lbl, lv_color_hex(0xFFD166), 0);
-	lv_obj_align(tft_ping_lbl, LV_ALIGN_TOP_LEFT, 0, 74);
-
-	tft_touch_lbl = lv_label_create(card);
-	lv_label_set_text(tft_touch_lbl, "Touch: idle");
-	lv_obj_set_style_text_font(tft_touch_lbl, &lv_font_montserrat_14, 0);
-	lv_obj_set_style_text_color(tft_touch_lbl, lv_color_hex(0xA8C0E0), 0);
-	lv_obj_align(tft_touch_lbl, LV_ALIGN_TOP_LEFT, 0, 98);
-
-	lv_obj_t *msg_box = lv_obj_create(card);
-
-	lv_obj_set_size(msg_box, 196, 84);
-	lv_obj_align(msg_box, LV_ALIGN_BOTTOM_MID, 0, 0);
-	lv_obj_set_style_bg_color(msg_box, lv_color_hex(0x0B1528), 0);
-	lv_obj_set_style_border_color(msg_box, lv_color_hex(0x3C5F96), 0);
-	lv_obj_set_style_border_width(msg_box, 1, 0);
-	lv_obj_set_style_radius(msg_box, 6, 0);
-	lv_obj_set_style_pad_all(msg_box, 6, 0);
-
-	tft_msg_lbl = lv_label_create(msg_box);
-	lv_label_set_long_mode(tft_msg_lbl, LV_LABEL_LONG_WRAP);
-	lv_obj_set_width(tft_msg_lbl, 180);
-	lv_label_set_text(tft_msg_lbl, tft_custom_msg);
-	lv_obj_set_style_text_font(tft_msg_lbl, &lv_font_montserrat_14, 0);
-	lv_obj_set_style_text_color(tft_msg_lbl, lv_color_hex(0xFFFFFF), 0);
-	lv_obj_align(tft_msg_lbl, LV_ALIGN_TOP_LEFT, 0, 0);
-
-	/* Live touch cursor dot on top of screen */
-	tft_touch_dot = lv_obj_create(scr);
-	lv_obj_set_size(tft_touch_dot, 12, 12);
-	lv_obj_set_style_radius(tft_touch_dot, LV_RADIUS_CIRCLE, 0);
-	lv_obj_set_style_bg_color(tft_touch_dot, lv_color_hex(0xFF3B30), 0);
-	lv_obj_set_style_border_width(tft_touch_dot, 0, 0);
-	lv_obj_add_flag(tft_touch_dot, LV_OBJ_FLAG_HIDDEN);
-}
+static struct app_status_snapshot __attribute__((section(".ext_ram.bss"))) ui_snap;
 
 /**
- * @brief Build OLED status display user interface.
- * @param oled_disp OLED display device pointer.
+ * @brief Refresh 1 Hz CPU0 load, LVGL FPS, and SRAM/PSRAM memory telemetry.
  */
-static void build_oled_ui(lv_display_t *oled_disp)
+static void refresh_telemetry(void)
 {
-	lv_display_set_default(oled_disp);
+	int load = cpu_load_get_cpu(0U, true);
+	struct sys_memory_stats hs = { 0 };
 
-	lv_obj_t *scr = lv_screen_active();
-
-	lv_obj_set_style_bg_color(scr, lv_color_black(), 0);
-	lv_obj_set_style_bg_opa(scr, LV_OPA_COVER, 0);
-
-	for (size_t i = 0; i < OLED_MAX_LINES; i++) {
-		oled_line_lbls[i] = lv_label_create(scr);
-		lv_label_set_text(oled_line_lbls[i], "");
-		lv_obj_set_style_text_font(oled_line_lbls[i], &lv_font_unscii_8, 0);
-		lv_obj_set_style_text_color(oled_line_lbls[i], lv_color_white(), 0);
-		lv_obj_align(oled_line_lbls[i], LV_ALIGN_TOP_LEFT, 0, (int32_t)(i * 11U));
-	}
-	lv_label_set_text(oled_line_lbls[0], "Hello World!");
-	lv_label_set_text(oled_line_lbls[1], "IP: pending");
-	lv_label_set_text(oled_line_lbls[2], "ETH: waiting...");
-}
-
-/**
- * @brief Update UI labels with current network, link, and touch status.
- * @param link_state Ethernet link state pointer.
- * @param has_tft True if TFT display is active.
- * @param has_oled True if OLED display is active.
- */
-static void update_ui_labels(const struct phy_link_state *link_state,
-			     bool has_tft,
-			     bool has_oled)
-{
-	char buf[64];
-
+	(void)sys_heap_runtime_stats_get(&_system_heap.heap, &hs);
 	k_mutex_lock(&state_lock, K_FOREVER);
-	bool custom_oled = oled_custom_mode;
-	char msg_copy[TFT_MSG_MAX_LEN];
-	char oled_copy[OLED_MAX_LINES][OLED_LINE_MAX_LEN];
-
-	strncpy(msg_copy, tft_custom_msg, sizeof(msg_copy));
-	msg_copy[sizeof(msg_copy) - 1] = '\0';
-	memcpy(oled_copy, oled_custom_lines, sizeof(oled_copy));
-	bool t_pressed = touch_pressed_cur;
-	int32_t t_x = touch_x_cur;
-	int32_t t_y = touch_y_cur;
-	uint32_t t_cnt = touch_total_count;
+	cpu0_load_pct = (load >= 0) ? (uint16_t)load : 0U;
+	lvgl_fps = (uint16_t)lvgl_frame_cnt;
+	lvgl_frame_cnt = 0U;
+	sram_used_bytes = (uint32_t)((uintptr_t)_end - (uintptr_t)user_sram_org);
+	sram_total_bytes = (uint32_t)((uintptr_t)user_sram_end - (uintptr_t)user_sram_org);
+	psram_used_bytes = (uint32_t)((uintptr_t)_ext_ram_end - (uintptr_t)_ext_ram_start) +
+			   (uint32_t)hs.allocated_bytes;
+	psram_total_bytes = CONFIG_SOC_FAMILY_ESPRESSIF_SPIRAM_SIZE;
 	k_mutex_unlock(&state_lock);
-
-	if (has_tft) {
-		if (link_state->is_up) {
-			snprintf(buf, sizeof(buf), "Link: UP (%s)", phy_speed_to_str(link_state->speed));
-			lv_obj_set_style_text_color(tft_link_lbl, lv_color_hex(0x4ADE80), 0);
-		} else {
-			snprintf(buf, sizeof(buf), "Link: DOWN");
-			lv_obj_set_style_text_color(tft_link_lbl, lv_color_hex(0xF87171), 0);
-		}
-		lv_label_set_text(tft_link_lbl, buf);
-
-		snprintf(buf, sizeof(buf), "IP: %s", ip_str);
-		lv_label_set_text(tft_ip_lbl, buf);
-
-		snprintf(buf, sizeof(buf), "LP Core: %u hb", lp_heartbeat_count);
-		lv_label_set_text(tft_lp_lbl, buf);
-
-		if (ping_ok_count > 0) {
-			snprintf(buf, sizeof(buf), "Ping: OK (%ld ms)", (long)ping_last_rtt_ms);
-			lv_obj_set_style_text_color(tft_ping_lbl, lv_color_hex(0x4ADE80), 0);
-			lv_label_set_text(tft_ping_lbl, buf);
-		} else if (has_ipv4) {
-			lv_obj_set_style_text_color(tft_ping_lbl, lv_color_hex(0xFFD166), 0);
-			lv_label_set_text(tft_ping_lbl, "Ping: probing GW...");
-		} else {
-			lv_obj_set_style_text_color(tft_ping_lbl, lv_color_hex(0xFFD166), 0);
-			lv_label_set_text(tft_ping_lbl, "Ping: waiting DHCP");
-		}
-
-		snprintf(buf, sizeof(buf), "Touch #%u: (%d,%d)", t_cnt, t_x, t_y);
-		lv_label_set_text(tft_touch_lbl, buf);
-		lv_label_set_text(tft_msg_lbl, msg_copy[0] ? msg_copy : "(cleared)");
-
-		if (t_pressed) {
-			lv_obj_set_pos(tft_touch_dot, CLAMP(t_x - 6, 0, (int32_t)TFT_WIDTH - 12),
-				       CLAMP(t_y - 6, 0, (int32_t)TFT_HEIGHT - 12));
-			lv_obj_remove_flag(tft_touch_dot, LV_OBJ_FLAG_HIDDEN);
-		} else {
-			lv_obj_add_flag(tft_touch_dot, LV_OBJ_FLAG_HIDDEN);
-		}
-	}
-
-	if (has_oled) {
-		if (custom_oled) {
-			for (size_t i = 0; i < OLED_MAX_LINES; i++) {
-				lv_label_set_text(oled_line_lbls[i], oled_copy[i]);
-			}
-		} else {
-			lv_label_set_text(oled_line_lbls[0], "Hello World!");
-			lv_label_set_text(oled_line_lbls[1], has_ipv4 ? ip_str : "IP: pending");
-			if (ping_ok_count > 0) {
-				snprintf(buf, sizeof(buf), "GW:%ldms LP:%u",
-					 (long)ping_last_rtt_ms, lp_heartbeat_count);
-				lv_label_set_text(oled_line_lbls[2], buf);
-			} else {
-				snprintf(buf, sizeof(buf), link_state->is_up ? "DHCP LP:%u" : "DOWN LP:%u",
-					 lp_heartbeat_count);
-				lv_label_set_text(oled_line_lbls[2], buf);
-			}
-		}
-	}
 }
 
 void app_get_status_snapshot(struct app_status_snapshot *out)
 {
 	struct net_stats_eth eth_stats = {0};
 	struct net_stats all_stats = {0};
+	struct audio_dsp_status aud = {0};
+	struct led_ctrl_status led = {0};
 
 	if (eth_iface != NULL) {
 		(void)net_mgmt(NET_REQUEST_STATS_GET_ETHERNET, eth_iface,
@@ -611,13 +488,24 @@ void app_get_status_snapshot(struct app_status_snapshot *out)
 	out->hp_uptime_ms = k_uptime_get();
 	out->lp_heartbeats = lp_heartbeat_count;
 	out->lp_last_seen_ms = lp_last_seen_ms;
+	out->lp_uptime_s = lp_uptime_s;
+	out->lp_wdt_timeouts = lp_wdt_timeouts;
+	out->lp_wdt_alert = lp_wdt_alert;
+	out->boot_btn_count = boot_btn_count;
+	out->smp_supported = false;
+	out->cpu0_load_pct = cpu0_load_pct;
+	out->fps = lvgl_fps;
+	out->sram_used_bytes = sram_used_bytes;
+	out->sram_total_bytes = sram_total_bytes;
+	out->psram_used_bytes = psram_used_bytes;
+	out->psram_total_bytes = psram_total_bytes;
 	out->tft_ready = tft_ok;
 	out->oled_ready = oled_ok;
 	out->touch_ready = touch_ok;
 	out->link_up = link_up;
-	strncpy(out->speed_str, speed_str, sizeof(out->speed_str) - 1);
-	strncpy(out->ip_str, ip_str, sizeof(out->ip_str) - 1);
-	strncpy(out->gw_str, gw_str, sizeof(out->gw_str) - 1);
+	snprintf(out->speed_str, sizeof(out->speed_str), "%s", speed_str);
+	snprintf(out->ip_str, sizeof(out->ip_str), "%s", ip_str);
+	snprintf(out->gw_str, sizeof(out->gw_str), "%s", gw_str);
 	out->ping_ok = ping_ok_count;
 	out->ping_fail = ping_fail_count;
 	out->last_rtt_ms = ping_last_rtt_ms;
@@ -629,7 +517,7 @@ void app_get_status_snapshot(struct app_status_snapshot *out)
 		eth_stats.pkts.rx : all_stats.ipv4.recv;
 	out->eth_tx_pkts = (eth_stats.pkts.tx > 0U) ?
 		eth_stats.pkts.tx : all_stats.ipv4.sent;
-	strncpy(out->tft_msg, tft_custom_msg, sizeof(out->tft_msg) - 1);
+	snprintf(out->tft_msg, sizeof(out->tft_msg), "%s", tft_custom_msg);
 	out->oled_custom_mode = oled_custom_mode;
 	memcpy(out->oled_lines, oled_custom_lines, sizeof(out->oled_lines));
 	out->touch_pressed = touch_pressed_cur;
@@ -644,6 +532,45 @@ void app_get_status_snapshot(struct app_status_snapshot *out)
 		out->touch_hist[i] = touch_hist[(oldest + i) % TOUCH_HISTORY_MAX];
 	}
 	k_mutex_unlock(&state_lock);
+
+	audio_dsp_get_status(&aud);
+	out->audio_ready = aud.ready;
+	out->audio_playing = aud.playing;
+	out->audio_paused = aud.paused;
+	out->audio_recording = aud.recording;
+	out->audio_volume = aud.volume;
+	out->audio_muted = aud.muted;
+	out->audio_mic_gain = aud.mic_gain;
+	out->audio_src = aud.src;
+	out->audio_out = aud.out;
+	out->rec_samples = aud.rec_samples;
+	out->rec_max_samples = AUDIO_REC_MAX_SAMPLES;
+	out->song_samples = aud.song_samples;
+	out->song_max_samples = AUDIO_SONG_MAX_SAMPLES;
+	out->song_pos = aud.song_pos;
+	snprintf(out->song_name, sizeof(out->song_name), "%s", aud.song_name);
+	out->stream_buffered_ms = aud.stream_buffered_ms;
+	out->audio_rx_err = aud.rx_err;
+	out->audio_tx_err = aud.tx_err;
+	memcpy(out->fft_bins, aud.fft_bins, sizeof(out->fft_bins));
+	out->fft_peak_hz = aud.fft_peak_hz;
+	out->fft_db = aud.fft_db;
+	out->fft_us = aud.fft_us;
+
+	bt_audio_get_status(out);
+
+	led_ctrl_get_status(&led);
+	out->led_ready = led.ready;
+	out->led_mode = led.mode;
+	out->led_r = led.r;
+	out->led_g = led.g;
+	out->led_b = led.b;
+	out->led_brightness = led.brightness;
+}
+
+void app_mark_ui_dirty(void)
+{
+	ui_text_dirty = true;
 }
 
 void app_set_tft_message(const char *text)
@@ -715,6 +642,7 @@ const uint8_t *app_get_tft_shadow_fb(size_t *size_bytes)
 	return tft_shadow_fb;
 }
 
+#ifdef CONFIG_NET_ZPERF
 /**
  * @brief Reports zperf iperf3 server session lifecycle and throughput results.
  *
@@ -758,6 +686,7 @@ static void start_zperf_servers(void)
 	printk("[ZPERF] iperf3 server listening on TCP/UDP port 5201 (tcp=%d udp=%d)\n",
 	       tcp_rc, udp_rc);
 }
+#endif
 
 /**
  * @brief HP core entry point.
@@ -791,7 +720,6 @@ int main(void)
 
 	if (tft_disp != NULL) {
 		lv_display_set_flush_cb(tft_disp, tft_mirror_flush_cb);
-		build_tft_ui(tft_disp);
 	}
 
 	if (oled_ok) {
@@ -802,13 +730,13 @@ int main(void)
 			lv_display_set_buffers(oled_disp, oled_lv_buf, NULL, sizeof(oled_lv_buf),
 					       LV_DISPLAY_RENDER_MODE_FULL);
 			lv_display_set_flush_cb(oled_disp, oled_flush_cb);
-			build_oled_ui(oled_disp);
 		}
 	}
 
-	if (tft_disp != NULL) {
-		lv_display_set_default(tft_disp);
-	}
+	tft_ui_init(tft_disp, oled_disp);
+	(void)led_ctrl_init();
+	(void)audio_dsp_init();
+	(void)bt_audio_init();
 
 	/* Setup dual-core mailbox IPC with LP core */
 	if (mbox_register_callback_dt(&mbox_rx, lp_mbox_cb, NULL) == 0) {
@@ -838,7 +766,9 @@ int main(void)
 	}
 
 	web_server_start();
+#ifdef CONFIG_NET_ZPERF
 	start_zperf_servers();
+#endif
 
 	struct phy_link_state link_state = {0};
 	bool prev_link_up = false;
@@ -846,7 +776,10 @@ int main(void)
 	int64_t next_phy_ms = 0;
 	int64_t next_ping_ms = k_uptime_get() + 1000;
 	int64_t next_refresh_ms = k_uptime_get() + 500;
-	int64_t next_mbox_ms = k_uptime_get() + 3000;
+	int64_t next_mbox_ms = k_uptime_get() + 1000;
+	int64_t next_telem_ms = k_uptime_get() + 1000;
+	int64_t next_ui_ms = k_uptime_get() + 150;
+	int64_t next_led_ms = k_uptime_get() + 80;
 
 	while (1) {
 		int64_t now = k_uptime_get();
@@ -876,8 +809,23 @@ int main(void)
 		}
 
 		if (now >= next_mbox_ms) {
-			(void)mbox_send_dt(&mbox_tx, NULL);
-			next_mbox_ms = now + 3000;
+			struct hp_alive_msg alive = {
+				.magic = LP_IPC_MAGIC,
+				.hp_seq = ++hp_keepalive_seq,
+			};
+			struct mbox_msg mmsg = {
+				.data = &alive,
+				.size = sizeof(alive),
+			};
+
+			(void)mbox_send_dt(&mbox_tx, &mmsg);
+			next_mbox_ms = now + 1000;
+		}
+
+		if (now >= next_telem_ms) {
+			refresh_telemetry();
+			net_state_dirty = true;
+			next_telem_ms = now + 1000;
 		}
 
 		if (ping_in_flight && (now - ping_sent_ms) > 2000) {
@@ -911,11 +859,20 @@ int main(void)
 			next_ping_ms = now + 5000;
 		}
 
-		if (net_state_dirty || ui_text_dirty || touch_ui_dirty) {
+		if (net_state_dirty || ui_text_dirty || touch_ui_dirty || now >= next_ui_ms) {
 			net_state_dirty = false;
 			ui_text_dirty = false;
 			touch_ui_dirty = false;
-			update_ui_labels(&link_state, tft_disp != NULL, oled_disp != NULL);
+			next_ui_ms = now + 150;
+			app_get_status_snapshot(&ui_snap);
+			tft_ui_refresh(&ui_snap);
+		} else if (now >= next_led_ms) {
+			app_get_status_snapshot(&ui_snap);
+		}
+
+		if (now >= next_led_ms) {
+			next_led_ms = now + 80;
+			led_ctrl_tick(&ui_snap);
 		}
 
 		lv_timer_handler();

@@ -11,7 +11,7 @@ Generates an offline Read-the-Docs Sphinx HTML site (`build/docs/html/index.html
 ```bash
 .agents/skills/fw-docs/scripts/fw_docs.sh --fetch-deps                 # one-time cache download into ~/.cache/fw-docs/
 .agents/skills/fw-docs/scripts/fw_docs.sh --standalone --clean         # full Sphinx site + standalone HTML
-.agents/skills/fw-docs/scripts/fw_docs.sh --no-build --standalone --embed-header apps/dualcore_web_demo/src/docs_bundle.h
+.agents/skills/fw-docs/scripts/fw_docs.sh --no-build --standalone --embed-header apps/dualcore_web_demo/generated/docs_bundle.h
 .agents/skills/fw-docs/scripts/fw_docs.sh --app dualcore_web_demo --serve  # filter app and serve locally on 127.0.0.1:8000
 ```
 

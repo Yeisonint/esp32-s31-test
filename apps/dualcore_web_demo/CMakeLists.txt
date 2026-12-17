@@ -6,6 +6,14 @@ project(dualcore_web_demo)
 
 target_sources(app PRIVATE
   src/main.c
+  src/audio_dsp.c
+  src/bt_audio.c
+  src/led_ctrl.c
+  src/tft_ui.c
   src/web_server.c
   ../common/weact_tft/weact_tft_pads.c
 )
+
+# Generated artifacts (fw-docs embed header) live outside src/ so agents and
+# code graphs do not index them.
+target_include_directories(app PRIVATE generated)

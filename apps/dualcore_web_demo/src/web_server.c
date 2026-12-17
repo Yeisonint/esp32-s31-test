@@ -5,132 +5,38 @@
 
 #include "web_server.h"
 #include "app_state.h"
+#include "audio_dsp.h"
+#include "bt_audio.h"
 #include "docs_bundle.h"
+#include "led_ctrl.h"
+#include "web_ui.h"
 
+#include <ctype.h>
 #include <errno.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <strings.h>
 #include <sys/time.h>
+
 #include <zephyr/kernel.h>
 #include <zephyr/net/socket.h>
 #include <zephyr/sys/printk.h>
+#include <zephyr/sys/util.h>
 
 #define HTTP_PORT        80
 #define WEB_STACK_SIZE   6144
 #define WEB_PRIORITY     6
-#define RECV_BUF_SIZE    1024
-#define JSON_BUF_SIZE    2304
+#define RECV_BUF_SIZE    2048
+#define JSON_BUF_SIZE    6144
+#define PCM_CHUNK_BYTES  4096
 
 K_SEM_DEFINE(web_start_sem, 0, 1);
 
 static char __attribute__((section(".ext_ram.bss"))) req_buf[RECV_BUF_SIZE];
 static char __attribute__((section(".ext_ram.bss"))) json_buf[JSON_BUF_SIZE];
+static uint8_t __attribute__((section(".ext_ram.bss"))) pcm_rx_buf[PCM_CHUNK_BYTES];
 
-static const char INDEX_HTML[] =
-	"<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\">"
-	"<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
-	"<title>ESP32-S31 Dual-Core Console</title>"
-	"<style>"
-	"body{margin:0;font-family:system-ui,-apple-system,sans-serif;background:#0b1528;color:#e2ecff;}"
-	"header{display:flex;justify-content:space-between;align-items:center;padding:14px 24px;"
-	"background:#132440;border-bottom:1px solid #2b4c7e;}"
-	"header h1{margin:0;font-size:18px;color:#00e5ff;}"
-	"nav a{color:#fff;background:#1d6fa5;padding:7px 14px;border-radius:6px;text-decoration:none;font-size:13px;margin-left:8px;}"
-	"nav a.alt{background:#243b61;border:1px solid #3c5f96;}"
-	".grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(310px,1fr));gap:16px;padding:20px 24px;max-width:1360px;margin:auto;}"
-	".card{background:#132440;border:1px solid #2b4c7e;border-radius:10px;padding:16px;}"
-	".card h2{margin:0 0 12px 0;font-size:15px;color:#7dd3fc;border-bottom:1px solid #223b63;padding-bottom:6px;}"
-	".kv{display:grid;grid-template-columns:135px 1fr;gap:6px 10px;font-size:13px;}"
-	".kv b{color:#94b0d6;}"
-	"textarea,input[type=text]{width:100%;box-sizing:border-box;background:#0a1222;color:#e2ecff;"
-	"border:1px solid #35588c;border-radius:6px;padding:8px;font-family:monospace;font-size:13px;margin:6px 0 10px 0;}"
-	"button{background:#0284c7;color:#fff;border:0;border-radius:6px;padding:8px 13px;font-size:13px;cursor:pointer;margin-right:6px;}"
-	"button.sec{background:#334155;} button:hover{filter:brightness(1.12);}"
-	"#lcdWrap{display:flex;flex-direction:column;align-items:center;gap:10px;}"
-	"canvas{border:2px solid #2b4c7e;border-radius:6px;background:#000;image-rendering:pixelated;max-width:100%;}"
-	".log{background:#09101f;border:1px solid #223b63;border-radius:6px;padding:8px;height:130px;overflow:auto;font:12px monospace;width:100%;box-sizing:border-box;}"
-	".ok{color:#4ade80;} .bad{color:#f87171;} .warn{color:#ffd166;}"
-	"</style></head><body>"
-	"<header><h1>ESP32-S31 Dual-Core Test Portal</h1>"
-	"<nav><a class=\"alt\" href=\"/\">Test Console</a><a href=\"/docs\">Embedded Docs (Offline)</a></nav></header>"
-	"<div class=\"grid\">"
-	"<div class=\"card\"><h2>System &amp; Dual-Core IPC</h2><div class=\"kv\">"
-	"<b>HP Uptime</b><span id=\"hpUp\">-</span>"
-	"<b>LP Heartbeats</b><span id=\"lpCnt\">-</span>"
-	"<b>LP Last Seen</b><span id=\"lpAgo\">-</span>"
-	"<b>Displays</b><span id=\"devs\">-</span>"
-	"<b>Touch Sensor</b><span id=\"tchState\">-</span>"
-	"</div></div>"
-	"<div class=\"card\"><h2>RGMII Gigabit Ethernet</h2><div class=\"kv\">"
-	"<b>Link</b><span id=\"ethLink\">-</span>"
-	"<b>IPv4 / GW</b><span id=\"ethIp\">-</span>"
-	"<b>Gateway Ping</b><span id=\"ethPing\">-</span>"
-	"<b>RX / TX Bytes</b><span id=\"ethBytes\">-</span>"
-	"<b>RX / TX Pkts</b><span id=\"ethPkts\">-</span>"
-	"</div><div style=\"margin-top:12px;\"><button onclick=\"pingNow()\">Ping Gateway Now</button></div></div>"
-	"<div class=\"card\"><h2>TFT Message Box (ILI9341)</h2>"
-	"<input id=\"tftTxt\" type=\"text\" maxlength=\"90\" placeholder=\"Enter text to display on TFT...\">"
-	"<button onclick=\"sendTft()\">Send to TFT</button>"
-	"<button class=\"sec\" onclick=\"clearTft()\">Clear</button>"
-	"<p style=\"font-size:12px;color:#94b0d6;margin:10px 0 0 0;\">Current: <code id=\"curTft\">-</code></p>"
-	"<h2 style=\"margin-top:18px;\">OLED Control (SSD1306 128x32)</h2>"
-	"<textarea id=\"oledTxt\" rows=\"3\" placeholder=\"Line 1&#10;Line 2&#10;Line 3\"></textarea>"
-	"<button onclick=\"sendOled()\">Write OLED</button>"
-	"<button class=\"sec\" onclick=\"resetOled()\">Restore Original</button>"
-	"<p style=\"font-size:12px;color:#94b0d6;margin:10px 0 0 0;\">Mode: <code id=\"oledMode\">-</code></p></div>"
-	"<div class=\"card\"><h2>Live TFT Mirror &amp; XPT2046 Touch</h2><div id=\"lcdWrap\">"
-	"<canvas id=\"scr\" width=\"240\" height=\"320\"></canvas>"
-	"<div class=\"log\" id=\"tchLog\">Waiting for touch events...</div></div></div>"
-	"</div>"
-	"<script>"
-	"const cv=document.getElementById('scr'),ctx=cv.getContext('2d'),img=ctx.createImageData(240,320);"
-	"let lastTouch={pressed:false,x:0,y:0};"
-	"async function postTxt(url,body){await fetch(url,{method:'POST',headers:{'Content-Type':'text/plain'},body:body||''});await pollStatus();}"
-	"function sendTft(){postTxt('/api/tft/text',document.getElementById('tftTxt').value);}"
-	"function clearTft(){document.getElementById('tftTxt').value='';postTxt('/api/tft/text','');}"
-	"function sendOled(){postTxt('/api/oled/text',document.getElementById('oledTxt').value);}"
-	"function resetOled(){postTxt('/api/oled/reset','');}"
-	"async function pingNow(){await fetch('/api/eth/ping',{method:'POST'});setTimeout(pollStatus,250);}"
-	"async function pollStatus(){"
-	"try{const r=await fetch('/api/status');if(!r.ok)return;const d=await r.json();"
-	"document.getElementById('hpUp').textContent=(d.hp_uptime_ms/1000).toFixed(1)+' s';"
-	"document.getElementById('lpCnt').textContent=d.lp_heartbeats+' pings (mbox0)';"
-	"document.getElementById('lpAgo').textContent=d.lp_last_seen_ms>=0?((d.hp_uptime_ms-d.lp_last_seen_ms)+' ms ago'):'waiting';"
-	"document.getElementById('devs').textContent='TFT:'+(d.tft_ready?'OK':'ERR')+' OLED:'+(d.oled_ready?'OK':'ERR');"
-	"document.getElementById('tchState').textContent=(d.touch_ready?'OK':'ERR')+' | '+(d.touch_pressed?('DOWN ('+d.touch_x+','+d.touch_y+')'):'idle')+' | total='+d.touch_count;"
-	"const lk=document.getElementById('ethLink');lk.textContent=d.link_up?('UP ('+d.speed+')'):'DOWN';lk.className=d.link_up?'ok':'bad';"
-	"document.getElementById('ethIp').textContent=d.ip+' / '+d.gw;"
-	"document.getElementById('ethPing').textContent='ok='+d.ping_ok+' fail='+d.ping_fail+' rtt='+(d.last_rtt_ms>=0?(d.last_rtt_ms+' ms'):'-');"
-	"document.getElementById('ethBytes').textContent=d.eth_rx_bytes+' / '+d.eth_tx_bytes;"
-	"document.getElementById('ethPkts').textContent=d.eth_rx_pkts+' / '+d.eth_tx_pkts;"
-	"document.getElementById('curTft').textContent=d.tft_msg||'(empty)';"
-	"document.getElementById('oledMode').textContent=d.oled_custom_mode?'custom text':'default Hello/ETH';"
-	"lastTouch={pressed:d.touch_pressed,x:d.touch_x,y:d.touch_y};"
-	"if(d.touch_history&&d.touch_history.length){"
-	"document.getElementById('tchLog').innerHTML=d.touch_history.slice().reverse().map(e=>"
-	"'['+(e.uptime_ms/1000).toFixed(2)+'s] '+(e.pressed?'DOWN':'UP  ')+' x='+e.x+' y='+e.y).join('<br>');}"
-	"}catch(e){}}"
-	"async function pollScreen(){"
-	"try{const r=await fetch('/api/screen.rgb565');if(!r.ok)return;const buf=new Uint8Array(await r.arrayBuffer());"
-	"const out=img.data;const n=Math.min(240*320,buf.length>>1);"
-	"for(let i=0;i<n;i++){const p=(buf[i*2]<<8)|buf[i*2+1];const o=i*4;"
-	"out[o]=((p>>11)&31)*255/31;out[o+1]=((p>>5)&63)*255/63;out[o+2]=(p&31)*255/31;out[o+3]=255;}"
-	"ctx.putImageData(img,0,0);"
-	"if(lastTouch.pressed){ctx.strokeStyle='#ff3b30';ctx.lineWidth=2;ctx.beginPath();"
-	"ctx.arc(lastTouch.x,lastTouch.y,9,0,6.283);ctx.moveTo(lastTouch.x-13,lastTouch.y);ctx.lineTo(lastTouch.x+13,lastTouch.y);"
-	"ctx.moveTo(lastTouch.x,lastTouch.y-13);ctx.lineTo(lastTouch.x,lastTouch.y+13);ctx.stroke();}"
-	"}catch(e){}}"
-	"pollStatus();pollScreen();setInterval(pollStatus,900);setInterval(pollScreen,1200);"
-	"</script></body></html>\n";
-
-/**
- * @brief Send all buffer bytes over TCP socket.
- * @param sock Socket descriptor.
- * @param buf Data buffer pointer.
- * @param len Number of bytes to send.
- * @return 0 on success, -1 on error.
- */
 static int send_all(int sock, const void *buf, size_t len)
 {
 	const uint8_t *p = (const uint8_t *)buf;
@@ -158,6 +64,9 @@ static size_t json_escape(char *dst, size_t dst_len, const char *src)
 {
 	size_t j = 0;
 
+	if (dst_len == 0U) {
+		return 0U;
+	}
 	for (size_t i = 0; src[i] != '\0' && (j + 6U) < dst_len; i++) {
 		unsigned char c = (unsigned char)src[i];
 
@@ -189,7 +98,7 @@ static size_t json_escape(char *dst, size_t dst_len, const char *src)
 static void send_http_response(int sock, const char *status, const char *ctype,
 			       const char *extra_hdr, const void *body, size_t body_len)
 {
-	char hdr[256];
+	char hdr[320];
 	int hlen = snprintf(hdr, sizeof(hdr),
 			    "HTTP/1.1 %s\r\n"
 			    "Content-Type: %s\r\n"
@@ -200,26 +109,112 @@ static void send_http_response(int sock, const char *status, const char *ctype,
 			    status, ctype, (unsigned int)body_len,
 			    extra_hdr ? extra_hdr : "");
 
-	if (hlen > 0 && send_all(sock, hdr, (size_t)hlen) == 0 && body_len > 0U) {
+	if (hlen > 0 && send_all(sock, hdr, (size_t)hlen) == 0 && body_len > 0U && body != NULL) {
 		(void)send_all(sock, body, body_len);
 	}
 }
 
+static int hex_nibble(char c)
+{
+	if (c >= '0' && c <= '9') {
+		return c - '0';
+	}
+	if (c >= 'a' && c <= 'f') {
+		return 10 + (c - 'a');
+	}
+	if (c >= 'A' && c <= 'F') {
+		return 10 + (c - 'A');
+	}
+	return -1;
+}
+
 /**
- * @brief Handle system status JSON API request.
+ * @brief Extract and URL-decode a key=value parameter from a query or form string.
+ * @param params Amperstand-delimited key=value string.
+ * @param key Parameter name to match.
+ * @param out Destination buffer for decoded value.
+ * @param out_len Size of destination buffer.
+ * @return True if key was found, false otherwise.
+ */
+static bool param_get(const char *params, const char *key, char *out, size_t out_len)
+{
+	size_t klen;
+	const char *p;
+
+	if (params == NULL || key == NULL || out == NULL || out_len == 0U) {
+		return false;
+	}
+	klen = strlen(key);
+	p = params;
+
+	while (*p != '\0') {
+		const char *eq;
+		const char *amp = strchr(p, '&');
+		size_t seg_len = (amp != NULL) ? (size_t)(amp - p) : strlen(p);
+
+		eq = memchr(p, '=', seg_len);
+		if (eq != NULL && (size_t)(eq - p) == klen && strncmp(p, key, klen) == 0) {
+			const char *v = eq + 1;
+			size_t vlen = seg_len - klen - 1U;
+			size_t i = 0U;
+			size_t j = 0U;
+
+			while (i < vlen && (j + 1U) < out_len) {
+				if (v[i] == '+') {
+					out[j++] = ' ';
+					i++;
+				} else if (v[i] == '%' && (i + 2U) < vlen) {
+					int hi = hex_nibble(v[i + 1U]);
+					int lo = hex_nibble(v[i + 2U]);
+
+					if (hi >= 0 && lo >= 0) {
+						out[j++] = (char)((hi << 4) | lo);
+						i += 3U;
+					} else {
+						out[j++] = v[i++];
+					}
+				} else {
+					out[j++] = v[i++];
+				}
+			}
+			out[j] = '\0';
+			return true;
+		}
+		if (amp == NULL) {
+			break;
+		}
+		p = amp + 1;
+	}
+	return false;
+}
+
+/**
+ * @brief Handle system status JSON API request (/api/status).
  * @param sock Socket descriptor.
  */
+static struct app_status_snapshot __attribute__((section(".ext_ram.bss"))) ws_snap;
+
 static void handle_status_json(int sock)
 {
-	struct app_status_snapshot snap;
 	char esc_tft[TFT_MSG_MAX_LEN * 2U];
+	char esc_song[SONG_NAME_MAX_LEN * 2U];
+	char esc_bt_name[64];
+	int off;
+	size_t i;
 
-	app_get_status_snapshot(&snap);
-	json_escape(esc_tft, sizeof(esc_tft), snap.tft_msg);
+	app_get_status_snapshot(&ws_snap);
+	json_escape(esc_tft, sizeof(esc_tft), ws_snap.tft_msg);
+	json_escape(esc_song, sizeof(esc_song), ws_snap.song_name);
+	json_escape(esc_bt_name, sizeof(esc_bt_name), ws_snap.bt_conn_name);
 
-	int off = snprintf(
+	off = snprintf(
 		json_buf, sizeof(json_buf),
 		"{\"hp_uptime_ms\":%lld,\"lp_heartbeats\":%u,\"lp_last_seen_ms\":%lld,"
+		"\"lp_uptime_s\":%u,\"lp_wdt_timeouts\":%u,\"lp_wdt_alert\":%s,"
+		"\"boot_btn_count\":%u,\"smp_supported\":%s,"
+		"\"cpu0_load_pct\":%u,\"fps\":%u,"
+		"\"sram_used_bytes\":%u,\"sram_total_bytes\":%u,"
+		"\"psram_used_bytes\":%u,\"psram_total_bytes\":%u,"
 		"\"tft_ready\":%s,\"oled_ready\":%s,\"touch_ready\":%s,"
 		"\"link_up\":%s,\"speed\":\"%s\",\"ip\":\"%s\",\"gw\":\"%s\","
 		"\"ping_ok\":%u,\"ping_fail\":%u,\"last_rtt_ms\":%lld,"
@@ -227,22 +222,81 @@ static void handle_status_json(int sock)
 		"\"eth_rx_pkts\":%u,\"eth_tx_pkts\":%u,"
 		"\"tft_msg\":\"%s\",\"oled_custom_mode\":%s,"
 		"\"touch_pressed\":%s,\"touch_x\":%d,\"touch_y\":%d,\"touch_count\":%u,"
-		"\"touch_history\":[",
-		(long long)snap.hp_uptime_ms, snap.lp_heartbeats, (long long)snap.lp_last_seen_ms,
-		snap.tft_ready ? "true" : "false",
-		snap.oled_ready ? "true" : "false",
-		snap.touch_ready ? "true" : "false",
-		snap.link_up ? "true" : "false",
-		snap.speed_str, snap.ip_str, snap.gw_str,
-		snap.ping_ok, snap.ping_fail, (long long)snap.last_rtt_ms,
-		(unsigned long long)snap.eth_rx_bytes, (unsigned long long)snap.eth_tx_bytes,
-		snap.eth_rx_pkts, snap.eth_tx_pkts,
-		esc_tft, snap.oled_custom_mode ? "true" : "false",
-		snap.touch_pressed ? "true" : "false",
-		snap.touch_x, snap.touch_y, snap.touch_count);
+		"\"audio_ready\":%s,\"audio_playing\":%s,\"audio_paused\":%s,"
+		"\"audio_recording\":%s,\"audio_volume\":%u,\"audio_muted\":%s,"
+		"\"audio_mic_gain\":%u,\"audio_src\":%d,\"audio_out\":%d,"
+		"\"rec_samples\":%u,\"rec_max_samples\":%u,"
+		"\"song_samples\":%u,\"song_max_samples\":%u,\"song_pos\":%u,\"song_name\":\"%s\","
+		"\"stream_buffered_ms\":%u,\"audio_rx_err\":%u,\"audio_tx_err\":%u,"
+		"\"fft_peak_hz\":%u,\"fft_db\":%d,\"fft_us\":%u,"
+		"\"bt_ready\":%s,\"bt_classic_supported\":%s,\"bt_scanning\":%s,"
+		"\"bt_connected\":%s,\"bt_a2dp_streaming\":%s,"
+		"\"bt_rx_pkts\":%u,\"bt_rx_bytes\":%u,"
+		"\"bt_conn_name\":\"%s\",\"bt_conn_mac\":\"%s\","
+		"\"led_ready\":%s,\"led_mode\":%d,\"led_r\":%u,\"led_g\":%u,"
+		"\"led_b\":%u,\"led_brightness\":%u,\"fft_bins\":[",
+		(long long)ws_snap.hp_uptime_ms, ws_snap.lp_heartbeats, (long long)ws_snap.lp_last_seen_ms,
+		ws_snap.lp_uptime_s, ws_snap.lp_wdt_timeouts, ws_snap.lp_wdt_alert ? "true" : "false",
+		ws_snap.boot_btn_count, ws_snap.smp_supported ? "true" : "false",
+		ws_snap.cpu0_load_pct, ws_snap.fps,
+		ws_snap.sram_used_bytes, ws_snap.sram_total_bytes,
+		ws_snap.psram_used_bytes, ws_snap.psram_total_bytes,
+		ws_snap.tft_ready ? "true" : "false",
+		ws_snap.oled_ready ? "true" : "false",
+		ws_snap.touch_ready ? "true" : "false",
+		ws_snap.link_up ? "true" : "false",
+		ws_snap.speed_str, ws_snap.ip_str, ws_snap.gw_str,
+		ws_snap.ping_ok, ws_snap.ping_fail, (long long)ws_snap.last_rtt_ms,
+		(unsigned long long)ws_snap.eth_rx_bytes, (unsigned long long)ws_snap.eth_tx_bytes,
+		ws_snap.eth_rx_pkts, ws_snap.eth_tx_pkts,
+		esc_tft, ws_snap.oled_custom_mode ? "true" : "false",
+		ws_snap.touch_pressed ? "true" : "false",
+		ws_snap.touch_x, ws_snap.touch_y, ws_snap.touch_count,
+		ws_snap.audio_ready ? "true" : "false",
+		ws_snap.audio_playing ? "true" : "false",
+		ws_snap.audio_paused ? "true" : "false",
+		ws_snap.audio_recording ? "true" : "false",
+		ws_snap.audio_volume, ws_snap.audio_muted ? "true" : "false",
+		ws_snap.audio_mic_gain, (int)ws_snap.audio_src, (int)ws_snap.audio_out,
+		ws_snap.rec_samples, ws_snap.rec_max_samples,
+		ws_snap.song_samples, ws_snap.song_max_samples, ws_snap.song_pos, esc_song,
+		ws_snap.stream_buffered_ms, ws_snap.audio_rx_err, ws_snap.audio_tx_err,
+		ws_snap.fft_peak_hz, (int)ws_snap.fft_db, ws_snap.fft_us,
+		ws_snap.bt_ready ? "true" : "false",
+		ws_snap.bt_classic_supported ? "true" : "false",
+		ws_snap.bt_scanning ? "true" : "false",
+		ws_snap.bt_connected ? "true" : "false",
+		ws_snap.bt_a2dp_streaming ? "true" : "false",
+		ws_snap.bt_rx_pkts, ws_snap.bt_rx_bytes,
+		esc_bt_name, ws_snap.bt_conn_mac,
+		ws_snap.led_ready ? "true" : "false",
+		(int)ws_snap.led_mode, ws_snap.led_r, ws_snap.led_g, ws_snap.led_b, ws_snap.led_brightness);
 
-	for (size_t i = 0; i < snap.touch_hist_len && off > 0 && (size_t)off < sizeof(json_buf) - 96U; i++) {
-		const struct touch_event_rec *ev = &snap.touch_hist[i];
+	for (i = 0U; i < FFT_NUM_BINS && off > 0 && (size_t)off < sizeof(json_buf) - 16U; i++) {
+		off += snprintf(json_buf + off, sizeof(json_buf) - (size_t)off,
+				"%s%u", (i == 0U) ? "" : ",", ws_snap.fft_bins[i]);
+	}
+
+	if (off > 0 && (size_t)off < sizeof(json_buf) - 32U) {
+		off += snprintf(json_buf + off, sizeof(json_buf) - (size_t)off, "],\"bt_devs\":[");
+	}
+	for (i = 0U; i < ws_snap.bt_dev_count && off > 0 && (size_t)off < sizeof(json_buf) - 128U; i++) {
+		const struct bt_dev_info *d = &ws_snap.bt_devs[i];
+		char esc_dev[64];
+
+		json_escape(esc_dev, sizeof(esc_dev), d->name);
+		off += snprintf(json_buf + off, sizeof(json_buf) - (size_t)off,
+				"%s{\"mac\":\"%s\",\"name\":\"%s\",\"rssi\":%d,\"classic\":%s,\"type\":%u}",
+				(i == 0U) ? "" : ",",
+				d->mac, esc_dev, (int)d->rssi,
+				d->is_classic ? "true" : "false", (unsigned int)d->addr_type);
+	}
+
+	if (off > 0 && (size_t)off < sizeof(json_buf) - 32U) {
+		off += snprintf(json_buf + off, sizeof(json_buf) - (size_t)off, "],\"touch_history\":[");
+	}
+	for (i = 0U; i < ws_snap.touch_hist_len && off > 0 && (size_t)off < sizeof(json_buf) - 96U; i++) {
+		const struct touch_event_rec *ev = &ws_snap.touch_hist[i];
 
 		off += snprintf(json_buf + off, sizeof(json_buf) - (size_t)off,
 				"%s{\"x\":%d,\"y\":%d,\"pressed\":%s,\"uptime_ms\":%lld}",
@@ -250,11 +304,227 @@ static void handle_status_json(int sock)
 				ev->x, ev->y, ev->pressed ? "true" : "false",
 				(long long)ev->uptime_ms);
 	}
+
 	if (off > 0 && (size_t)off < sizeof(json_buf) - 4U) {
 		off += snprintf(json_buf + off, sizeof(json_buf) - (size_t)off, "]}");
 		send_http_response(sock, "200 OK", "application/json", NULL, json_buf, (size_t)off);
 	} else {
 		send_http_response(sock, "500 Internal Server Error", "text/plain", NULL, "json overflow", 13U);
+	}
+}
+
+static void put_le16(uint8_t *dst, uint16_t v)
+{
+	dst[0] = (uint8_t)(v & 0xFFU);
+	dst[1] = (uint8_t)((v >> 8) & 0xFFU);
+}
+
+static void put_le32(uint8_t *dst, uint32_t v)
+{
+	dst[0] = (uint8_t)(v & 0xFFU);
+	dst[1] = (uint8_t)((v >> 8) & 0xFFU);
+	dst[2] = (uint8_t)((v >> 16) & 0xFFU);
+	dst[3] = (uint8_t)((v >> 24) & 0xFFU);
+}
+
+/**
+ * @brief Stream recorded PSRAM mic audio as a 48 kHz mono 16-bit WAV file.
+ * @param sock Client socket descriptor.
+ */
+static void handle_wav_download(int sock)
+{
+	size_t sample_count = 0U;
+	const int16_t *pcm = audio_get_recording_pcm(&sample_count);
+	uint32_t data_bytes = (uint32_t)(sample_count * sizeof(int16_t));
+	uint8_t wav_hdr[44];
+	char http_hdr[256];
+	int hlen;
+
+	memcpy(&wav_hdr[0], "RIFF", 4U);
+	put_le32(&wav_hdr[4], 36U + data_bytes);
+	memcpy(&wav_hdr[8], "WAVE", 4U);
+	memcpy(&wav_hdr[12], "fmt ", 4U);
+	put_le32(&wav_hdr[16], 16U);
+	put_le16(&wav_hdr[20], 1U);
+	put_le16(&wav_hdr[22], 1U);
+	put_le32(&wav_hdr[24], AUDIO_SAMPLE_RATE_HZ);
+	put_le32(&wav_hdr[28], AUDIO_SAMPLE_RATE_HZ * 2U);
+	put_le16(&wav_hdr[32], 2U);
+	put_le16(&wav_hdr[34], 16U);
+	memcpy(&wav_hdr[36], "data", 4U);
+	put_le32(&wav_hdr[40], data_bytes);
+
+	hlen = snprintf(http_hdr, sizeof(http_hdr),
+			"HTTP/1.1 200 OK\r\n"
+			"Content-Type: audio/wav\r\n"
+			"Content-Disposition: attachment; filename=\"esp32s31_rec.wav\"\r\n"
+			"Content-Length: %u\r\n"
+			"Cache-Control: no-store\r\n"
+			"Connection: close\r\n\r\n",
+			(unsigned int)(44U + data_bytes));
+
+	if (hlen > 0 && send_all(sock, http_hdr, (size_t)hlen) == 0 &&
+	    send_all(sock, wav_hdr, sizeof(wav_hdr)) == 0 && data_bytes > 0U && pcm != NULL) {
+		(void)send_all(sock, pcm, data_bytes);
+	}
+}
+
+struct pcm_ingest_state {
+	uint8_t carry;
+	bool has_carry;
+	bool is_stream;
+};
+
+static void ingest_pcm_bytes(struct pcm_ingest_state *st, const uint8_t *buf, int len)
+{
+	int off = 0;
+	int pairs;
+
+	if (len <= 0) {
+		return;
+	}
+	if (st->has_carry) {
+		int16_t s = (int16_t)((uint16_t)st->carry | ((uint16_t)buf[0] << 8));
+
+		if (st->is_stream) {
+			(void)audio_stream_push(&s, 1U);
+		} else {
+			(void)audio_song_append(&s, 1U);
+		}
+		st->has_carry = false;
+		off = 1;
+	}
+
+	pairs = (len - off) / 2;
+	if (pairs > 0) {
+		const int16_t *samples = (const int16_t *)(buf + off);
+
+		if (st->is_stream) {
+			(void)audio_stream_push(samples, (size_t)pairs);
+		} else {
+			(void)audio_song_append(samples, (size_t)pairs);
+		}
+		off += pairs * 2;
+	}
+	if (off < len) {
+		st->carry = buf[off];
+		st->has_carry = true;
+	}
+}
+
+/**
+ * @brief Consume streamed raw 48 kHz mono int16 PCM payload directly from socket.
+ * @param sock Connected socket descriptor.
+ * @param initial Initial body bytes already buffered in req_buf.
+ * @param initial_len Number of initial body bytes available.
+ * @param total_len Expected total Content-Length in bytes.
+ * @param is_stream True for live HTTP stream ring, false for PSRAM song upload.
+ */
+static void ingest_pcm_body(int sock, const char *initial, int initial_len,
+			    int total_len, bool is_stream)
+{
+	int remaining = total_len - initial_len;
+	struct pcm_ingest_state st = { .is_stream = is_stream };
+
+	if (initial_len > 0) {
+		int take = MIN(initial_len, total_len);
+
+		ingest_pcm_bytes(&st, (const uint8_t *)initial, take);
+		remaining = total_len - take;
+	}
+
+	while (remaining > 0) {
+		size_t want = MIN((size_t)remaining, sizeof(pcm_rx_buf));
+		ssize_t n = zsock_recv(sock, pcm_rx_buf, want, 0);
+
+		if (n <= 0) {
+			break;
+		}
+		ingest_pcm_bytes(&st, pcm_rx_buf, (int)n);
+		remaining -= (int)n;
+	}
+}
+
+static void handle_audio_control(const char *params)
+{
+	char val[32];
+
+	if (param_get(params, "cmd", val, sizeof(val))) {
+		if (strcmp(val, "play") == 0) {
+			audio_dsp_play();
+		} else if (strcmp(val, "pause") == 0) {
+			audio_dsp_pause_toggle();
+		} else if (strcmp(val, "stop") == 0) {
+			audio_dsp_stop();
+		} else if (strcmp(val, "rec_start") == 0) {
+			audio_dsp_set_record(true);
+		} else if (strcmp(val, "rec_stop") == 0) {
+			audio_dsp_set_record(false);
+		}
+	}
+	if (param_get(params, "vol", val, sizeof(val))) {
+		audio_dsp_set_volume((uint8_t)CLAMP(atoi(val), 0, 100));
+	}
+	if (param_get(params, "mute", val, sizeof(val))) {
+		audio_dsp_set_mute(atoi(val) != 0);
+	}
+	if (param_get(params, "mic", val, sizeof(val))) {
+		audio_dsp_set_mic_gain((uint8_t)CLAMP(atoi(val), 0, 100));
+	}
+	if (param_get(params, "src", val, sizeof(val))) {
+		int s = atoi(val);
+
+		if (s >= 0 && s <= (int)AUDIO_SRC_STREAM) {
+			audio_dsp_set_source((enum audio_source)s);
+		}
+	}
+	if (param_get(params, "out", val, sizeof(val))) {
+		int o = atoi(val);
+
+		if (o >= 0 && o <= (int)AUDIO_OUT_OFF) {
+			audio_dsp_set_output((enum audio_output)o);
+		}
+	}
+}
+
+static void handle_led_control(const char *params)
+{
+	struct led_ctrl_status cur;
+	char val[16];
+	uint8_t r, g, b, br;
+	bool color_dirty = false;
+
+	led_ctrl_get_status(&cur);
+	r = cur.r;
+	g = cur.g;
+	b = cur.b;
+	br = cur.brightness;
+
+	if (param_get(params, "r", val, sizeof(val))) {
+		r = (uint8_t)CLAMP(atoi(val), 0, 255);
+		color_dirty = true;
+	}
+	if (param_get(params, "g", val, sizeof(val))) {
+		g = (uint8_t)CLAMP(atoi(val), 0, 255);
+		color_dirty = true;
+	}
+	if (param_get(params, "b", val, sizeof(val))) {
+		b = (uint8_t)CLAMP(atoi(val), 0, 255);
+		color_dirty = true;
+	}
+	if (param_get(params, "bright", val, sizeof(val))) {
+		br = (uint8_t)CLAMP(atoi(val), 0, 100);
+		color_dirty = true;
+	}
+	if (color_dirty) {
+		led_ctrl_set_color(r, g, b, br);
+	}
+	if (param_get(params, "mode", val, sizeof(val))) {
+		int m = atoi(val);
+
+		if (m >= 0 && m <= (int)LED_MODE_STATUS) {
+			led_ctrl_set_mode((enum led_mode)m);
+		}
 	}
 }
 
@@ -267,9 +537,16 @@ static void handle_client(int client_sock)
 	int total = 0;
 	int hdr_end = -1;
 	int content_len = 0;
+	char method[8] = { 0 };
+	char path[256] = { 0 };
+	char *query = "";
+	const char *params;
+	const char *body;
+	bool is_song_or_stream = false;
 
 	while (total < (int)sizeof(req_buf) - 1) {
-		ssize_t n = zsock_recv(client_sock, req_buf + total, sizeof(req_buf) - 1U - (size_t)total, 0);
+		ssize_t n = zsock_recv(client_sock, req_buf + total,
+				       sizeof(req_buf) - 1U - (size_t)total, 0);
 
 		if (n <= 0) {
 			break;
@@ -290,13 +567,29 @@ static void handle_client(int client_sock)
 					if (content_len < 0) {
 						content_len = 0;
 					}
-					if (hdr_end + content_len > (int)sizeof(req_buf) - 1) {
-						content_len = (int)sizeof(req_buf) - 1 - hdr_end;
-					}
 					break;
 				}
 			}
-			if (total >= hdr_end + content_len) {
+
+			if (content_len > 0) {
+				struct timeval body_to = { .tv_sec = 3, .tv_usec = 0 };
+
+				(void)zsock_setsockopt(client_sock, ZSOCK_SOL_SOCKET,
+						       ZSOCK_SO_RCVTIMEO, &body_to,
+						       sizeof(body_to));
+			}
+
+			if (sscanf(req_buf, "%7s %255s", method, path) == 2 &&
+			    (strncmp(path, "/api/audio/song", 15) == 0 ||
+			     strncmp(path, "/api/audio/stream", 17) == 0)) {
+				is_song_or_stream = true;
+				break;
+			}
+
+			int capped_len = MIN(content_len, (int)sizeof(req_buf) - 1 - hdr_end);
+
+			if (total >= hdr_end + capped_len) {
+				content_len = capped_len;
 				break;
 			}
 		}
@@ -304,16 +597,15 @@ static void handle_client(int client_sock)
 
 	if (hdr_end < 0) {
 		if (total > 0) {
-			send_http_response(client_sock, "400 Bad Request", "text/plain", NULL, "bad request", 11U);
+			send_http_response(client_sock, "400 Bad Request", "text/plain",
+					   NULL, "bad request", 11U);
 		}
 		return;
 	}
 
-	char method[8] = {0};
-	char path[64] = {0};
-
-	if (sscanf(req_buf, "%7s %63s", method, path) != 2) {
-		send_http_response(client_sock, "400 Bad Request", "text/plain", NULL, "bad request", 11U);
+	if (sscanf(req_buf, "%7s %255s", method, path) != 2) {
+		send_http_response(client_sock, "400 Bad Request", "text/plain",
+				   NULL, "bad request", 11U);
 		return;
 	}
 
@@ -321,9 +613,14 @@ static void handle_client(int client_sock)
 
 	if (qmark != NULL) {
 		*qmark = '\0';
+		query = qmark + 1;
 	}
 
-	const char *body = req_buf + hdr_end;
+	body = req_buf + hdr_end;
+	if (!is_song_or_stream && (hdr_end + content_len) <= (int)sizeof(req_buf) - 1) {
+		req_buf[hdr_end + content_len] = '\0';
+	}
+	params = (query[0] != '\0') ? query : body;
 
 	if (strcmp(method, "GET") == 0 && strcmp(path, "/") == 0) {
 		send_http_response(client_sock, "200 OK", "text/html; charset=utf-8", NULL,
@@ -340,6 +637,8 @@ static void handle_client(int client_sock)
 		const uint8_t *fb = app_get_tft_shadow_fb(&fb_len);
 
 		send_http_response(client_sock, "200 OK", "application/octet-stream", NULL, fb, fb_len);
+	} else if (strcmp(method, "GET") == 0 && strcmp(path, "/api/audio/recording.wav") == 0) {
+		handle_wav_download(client_sock);
 	} else if (strcmp(method, "POST") == 0 && strcmp(path, "/api/tft/text") == 0) {
 		app_set_tft_message(body);
 		send_http_response(client_sock, "200 OK", "text/plain", NULL, "ok", 2U);
@@ -357,6 +656,64 @@ static void handle_client(int client_sock)
 		} else {
 			send_http_response(client_sock, "409 Conflict", "text/plain", NULL, "no gateway", 10U);
 		}
+	} else if (strcmp(method, "POST") == 0 && strcmp(path, "/api/audio/control") == 0) {
+		handle_audio_control(params);
+		send_http_response(client_sock, "200 OK", "text/plain", NULL, "ok", 2U);
+	} else if (strcmp(method, "POST") == 0 && strcmp(path, "/api/audio/song") == 0) {
+		char mode[16] = "end";
+		char name[SONG_NAME_MAX_LEN] = "song.pcm";
+
+		(void)param_get(query, "mode", mode, sizeof(mode));
+		(void)param_get(query, "name", name, sizeof(name));
+		if (strcmp(mode, "begin") == 0 || (strcmp(mode, "append") != 0 && strcmp(mode, "end") != 0)) {
+			audio_song_begin(name);
+		}
+		if (content_len > 0) {
+			ingest_pcm_body(client_sock, body, total - hdr_end, content_len, false);
+		}
+		if (strcmp(mode, "end") == 0) {
+			audio_dsp_set_source(AUDIO_SRC_SONG);
+			audio_dsp_play();
+		}
+		send_http_response(client_sock, "200 OK", "text/plain", NULL, "ok", 2U);
+	} else if (strcmp(method, "POST") == 0 && strcmp(path, "/api/audio/stream") == 0) {
+		char ap[8] = "0";
+
+		if (content_len > 0) {
+			ingest_pcm_body(client_sock, body, total - hdr_end, content_len, true);
+		}
+		if (param_get(query, "autoplay", ap, sizeof(ap)) && atoi(ap) != 0) {
+			audio_dsp_set_source(AUDIO_SRC_STREAM);
+			audio_dsp_play();
+		}
+		send_http_response(client_sock, "200 OK", "text/plain", NULL, "ok", 2U);
+	} else if (strcmp(method, "POST") == 0 && strcmp(path, "/api/bt/scan") == 0) {
+		int rc = bt_audio_start_scan();
+
+		if (rc == 0 || rc == -EALREADY) {
+			send_http_response(client_sock, "200 OK", "text/plain", NULL, "scanning", 8U);
+		} else {
+			send_http_response(client_sock, "409 Conflict", "text/plain", NULL, "bt not ready", 12U);
+		}
+	} else if (strcmp(method, "POST") == 0 && strcmp(path, "/api/bt/connect") == 0) {
+		char mac[24] = "";
+		char tp[8] = "0";
+		int rc;
+
+		(void)param_get(params, "mac", mac, sizeof(mac));
+		(void)param_get(params, "type", tp, sizeof(tp));
+		rc = bt_audio_connect(mac, (uint8_t)atoi(tp));
+		if (rc == 0) {
+			send_http_response(client_sock, "200 OK", "text/plain", NULL, "connecting", 10U);
+		} else {
+			send_http_response(client_sock, "400 Bad Request", "text/plain", NULL, "bt connect err", 14U);
+		}
+	} else if (strcmp(method, "POST") == 0 && strcmp(path, "/api/bt/disconnect") == 0) {
+		(void)bt_audio_disconnect();
+		send_http_response(client_sock, "200 OK", "text/plain", NULL, "ok", 2U);
+	} else if (strcmp(method, "POST") == 0 && strcmp(path, "/api/led/set") == 0) {
+		handle_led_control(params);
+		send_http_response(client_sock, "200 OK", "text/plain", NULL, "ok", 2U);
 	} else {
 		send_http_response(client_sock, "404 Not Found", "text/plain", NULL, "not found", 9U);
 	}
@@ -414,7 +771,7 @@ static void web_server_thread(void *p1, void *p2, void *p3)
 			k_sleep(K_MSEC(50));
 			continue;
 		}
-		struct timeval rcv_to = { .tv_sec = 2, .tv_usec = 0 };
+		struct timeval rcv_to = { .tv_sec = 0, .tv_usec = 500000 };
 		struct timeval snd_to = { .tv_sec = 5, .tv_usec = 0 };
 
 		(void)zsock_setsockopt(client_sock, ZSOCK_SOL_SOCKET, ZSOCK_SO_RCVTIMEO,
