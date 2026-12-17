@@ -21,6 +21,56 @@
 #define AUDIO_THREAD_STACK    4096
 #define AUDIO_THREAD_PRIO     3
 #define M_PI_F                3.14159265358979323846f
+#define AUDIO_MIC_HPF_HZ      200.0f
+
+/** Second-order IIR section (Direct Form II Transposed). */
+struct biquad {
+	float b0, b1, b2, a1, a2;
+	float z1, z2;
+};
+
+/* Two cascaded stages form a 4th-order Butterworth high-pass on the mic */
+static struct biquad mic_hpf[2];
+
+/**
+ * @brief Initialize a biquad as an RBJ cookbook high-pass filter.
+ *
+ * @param bq Filter section to initialize (state is zeroed).
+ * @param fs Sample rate in Hz.
+ * @param fc Cutoff frequency in Hz.
+ * @param q  Quality factor.
+ */
+static void biquad_hpf_init(struct biquad *bq, float fs, float fc, float q)
+{
+	float w0 = 2.0f * M_PI_F * fc / fs;
+	float alpha = sinf(w0) / (2.0f * q);
+	float cw = cosf(w0);
+	float a0 = 1.0f + alpha;
+
+	bq->b0 = ((1.0f + cw) / 2.0f) / a0;
+	bq->b1 = (-(1.0f + cw)) / a0;
+	bq->b2 = bq->b0;
+	bq->a1 = (-2.0f * cw) / a0;
+	bq->a2 = (1.0f - alpha) / a0;
+	bq->z1 = 0.0f;
+	bq->z2 = 0.0f;
+}
+
+/**
+ * @brief Process one sample through a biquad section.
+ *
+ * @param bq Filter section.
+ * @param x  Input sample.
+ * @return Filtered sample.
+ */
+static inline float biquad_run(struct biquad *bq, float x)
+{
+	float y = bq->b0 * x + bq->z1;
+
+	bq->z1 = bq->b1 * x - bq->a1 * y + bq->z2;
+	bq->z2 = bq->b2 * x - bq->a2 * y;
+	return y;
+}
 
 static const struct gpio_dt_spec pa_ctrl =
 	GPIO_DT_SPEC_GET(DT_PATH(zephyr_user), pa_ctrl_gpios);
@@ -404,6 +454,260 @@ static bool queue_tx_block(bool to_speaker)
 	return true;
 }
 
+#define REC_NORM_TARGET_PEAK 29204
+#define REC_NORM_MIN_PEAK    64
+#define REC_NORM_MAX_GAIN_Q8 (16 * 256)
+#define REC_NORM_MIN_GAIN_Q8 (256 + 26)
+#define REC_NORM_CHUNK       4096U
+
+static struct k_work rec_norm_work;
+
+#define REC_GATE_WIN         480U
+#define REC_GATE_HANG        15U
+#define REC_GATE_LOOKAHEAD   2U
+#define REC_GATE_DB_BINS     97U
+#define REC_GATE_PCTL        20U
+#define REC_GATE_MIN_SPAN    15
+#define REC_GATE_THR_DB      10
+#define REC_GATE_CLOSED_GAIN 0.1f
+
+static uint8_t __attribute__((section(".ext_ram.bss")))
+	rec_gate_db[AUDIO_REC_MAX_SAMPLES / REC_GATE_WIN + 1U];
+
+/**
+ * @brief Attenuate low-level noise between words in the recording (in place).
+ *
+ * Computes a 10 ms RMS level per window, estimates the noise floor as the
+ * 20th percentile, and attenuates windows near the floor by 20 dB with a
+ * hangover, look-ahead and per-sample gain ramps. Skipped when the level
+ * spread is under 15 dB.
+ *
+ * @param buf Mono 16-bit PCM buffer.
+ * @param n Number of samples in @p buf.
+ */
+static void rec_apply_noise_gate(int16_t *buf, uint32_t n)
+{
+	uint32_t nwin = (n + REC_GATE_WIN - 1U) / REC_GATE_WIN;
+	uint32_t hist[REC_GATE_DB_BINS] = {0};
+	int top_db = 0;
+
+	for (uint32_t w = 0U; w < nwin; w++) {
+		uint32_t start = w * REC_GATE_WIN;
+		uint32_t end = MIN(start + REC_GATE_WIN, n);
+		float acc = 0.0f;
+		int db = 0;
+
+		for (uint32_t i = start; i < end; i++) {
+			float v = (float)buf[i];
+
+			acc += v * v;
+		}
+		if (acc > 0.0f) {
+			float rms = sqrtf(acc / (float)(end - start));
+			float d = 20.0f * log10f(rms / 32768.0f) + 96.0f;
+
+			db = (d < 0.0f) ? 0 : (d > 96.0f) ? 96 : (int)d;
+		}
+		rec_gate_db[w] = (uint8_t)db;
+		hist[db]++;
+		if (db > top_db) {
+			top_db = db;
+		}
+		if ((w & 15U) == 15U) {
+			k_yield();
+		}
+	}
+
+	uint32_t target = (nwin * REC_GATE_PCTL) / 100U;
+	uint32_t cum = 0U;
+	int floor_db = 0;
+
+	for (int b = 0; b < (int)REC_GATE_DB_BINS; b++) {
+		cum += hist[b];
+		if (cum > target) {
+			floor_db = b;
+			break;
+		}
+	}
+	if (top_db - floor_db < REC_GATE_MIN_SPAN) {
+		return;
+	}
+
+	int thr_db = floor_db + REC_GATE_THR_DB;
+	uint32_t closed = 0U;
+	uint32_t last_open = 0U;
+	bool seen_open = false;
+	float prev_gain = 1.0f;
+
+	for (uint32_t w = 0U; w < nwin; w++) {
+		bool open = false;
+
+		if ((int)rec_gate_db[w] >= thr_db) {
+			open = true;
+			last_open = w;
+			seen_open = true;
+		}
+		/* Look-ahead so word onsets are not clipped. */
+		for (uint32_t k = 1U; !open && k <= REC_GATE_LOOKAHEAD && (w + k) < nwin; k++) {
+			if ((int)rec_gate_db[w + k] >= thr_db) {
+				open = true;
+			}
+		}
+		/* Hangover after the last open window. */
+		if (!open && seen_open && (w - last_open) <= REC_GATE_HANG) {
+			open = true;
+		}
+
+		float gain = open ? 1.0f : REC_GATE_CLOSED_GAIN;
+		uint32_t start = w * REC_GATE_WIN;
+		uint32_t end = MIN(start + REC_GATE_WIN, n);
+
+		if (!open) {
+			closed++;
+		}
+		if (gain != 1.0f || prev_gain != 1.0f) {
+			float step = (gain - prev_gain) / (float)REC_GATE_WIN;
+			float g = prev_gain;
+
+			for (uint32_t i = start; i < end; i++) {
+				g += step;
+
+				int32_t v = (int32_t)((float)buf[i] * g);
+
+				if (v > 32767) {
+					v = 32767;
+				} else if (v < -32768) {
+					v = -32768;
+				}
+				buf[i] = (int16_t)v;
+			}
+		}
+		prev_gain = gain;
+		if ((w & 15U) == 15U) {
+			k_yield();
+		}
+	}
+
+	printk("[AUD] noise gate: floor %d dBFS, thr %d dBFS, %u%% closed\n",
+	       floor_db - 96, thr_db - 96, (closed * 100U) / nwin);
+}
+
+/**
+ * @brief Peak-normalize the finished recording in place (system workqueue).
+ *
+ * Skips silence, in-progress recordings and gains below about 0.2 dB. The
+ * audio lock is held only to snapshot the sample count.
+ *
+ * @param work Work item (unused).
+ */
+static void rec_normalize_handler(struct k_work *work)
+{
+	ARG_UNUSED(work);
+
+	uint32_t n;
+	bool recording;
+
+	k_mutex_lock(&audio_lock, K_FOREVER);
+	n = g_aud.rec_samples;
+	recording = g_aud.recording;
+	k_mutex_unlock(&audio_lock);
+	if (recording || n == 0U) {
+		return;
+	}
+
+	int32_t peak = 0;
+
+	for (uint32_t i = 0U; i < n; i++) {
+		int32_t v = rec_pcm_buf[i];
+
+		if (v < 0) {
+			v = -v;
+		}
+		if (v > peak) {
+			peak = v;
+		}
+	}
+	if (peak < REC_NORM_MIN_PEAK) {
+		return;
+	}
+
+	uint32_t gain_q8 = MIN((uint32_t)(REC_NORM_TARGET_PEAK * 256) / (uint32_t)peak,
+			       (uint32_t)REC_NORM_MAX_GAIN_Q8);
+
+	if (gain_q8 > REC_NORM_MIN_GAIN_Q8) {
+		for (uint32_t base = 0U; base < n; base += REC_NORM_CHUNK) {
+			uint32_t end = MIN(base + REC_NORM_CHUNK, n);
+
+			for (uint32_t i = base; i < end; i++) {
+				int32_t v = ((int32_t)rec_pcm_buf[i] * (int32_t)gain_q8) >> 8;
+
+				if (v > 32767) {
+					v = 32767;
+				} else if (v < -32768) {
+					v = -32768;
+				}
+				rec_pcm_buf[i] = (int16_t)v;
+			}
+			k_yield();
+		}
+
+		printk("[AUD] recording normalized: %u samples, peak %d, gain x%u.%02u\n",
+		       n, peak, gain_q8 >> 8, ((gain_q8 & 0xFFU) * 100U) >> 8);
+	}
+
+	rec_apply_noise_gate(rec_pcm_buf, n);
+}
+
+/** Fixed index within each RX block where the DMA re-arm gap step appears. */
+#define RX_GAP_IDX 2U
+/** Length of the decaying offset ramp applied after the gap step. */
+#define RX_GAP_RAMP 48U
+/** Step detection threshold as a multiple of the reference slope. */
+#define RX_GAP_K 1.0f
+/** Number of raw samples kept from the previous block. */
+#define RX_TAIL_LEN 16U
+
+static float rx_prev_tail[RX_TAIL_LEN];
+static float rx_work[AUDIO_BLOCK_FRAMES];
+static uint32_t rx_gap_fixes;
+
+/**
+ * @brief Conceal the step caused by the I2S RX DMA re-arm gap in one block.
+ * @param x Mono samples of the block (corrected in place).
+ * @param n Number of samples in @p x.
+ */
+static void rx_conceal_block_step(float *x, uint32_t n)
+{
+	if (n <= RX_GAP_IDX || n < RX_TAIL_LEN) {
+		return;
+	}
+
+	float pred = 2.0f * x[1] - x[0];
+	float step = x[RX_GAP_IDX] - pred;
+	float ref = 0.0f;
+
+	/* Mean |diff| over the 15 differences ending at the pair (x[0], x[1]). */
+	for (uint32_t k = 3U; k < RX_TAIL_LEN + 2U; k++) {
+		float cur = (k >= RX_TAIL_LEN) ? x[k - RX_TAIL_LEN] : rx_prev_tail[k];
+		float prv = (k - 1U >= RX_TAIL_LEN) ? x[k - 1U - RX_TAIL_LEN] :
+							rx_prev_tail[k - 1U];
+
+		ref += fabsf(cur - prv);
+	}
+	ref = ref / 15.0f + 1.0f;
+
+	if (fabsf(step) > RX_GAP_K * ref) {
+		for (uint32_t j = 0U; j < RX_GAP_RAMP && (RX_GAP_IDX + j) < n; j++) {
+			x[RX_GAP_IDX + j] -= step * (1.0f - (float)j / (float)RX_GAP_RAMP);
+		}
+		rx_gap_fixes++;
+	}
+
+	for (uint32_t k = 0U; k < RX_TAIL_LEN; k++) {
+		rx_prev_tail[k] = x[n - RX_TAIL_LEN + k];
+	}
+}
+
 /**
  * @brief Audio and FFT worker thread running full-duplex I2S0 at 48 kHz.
  * @param p1 Unused thread argument 1.
@@ -454,6 +758,11 @@ static void audio_dsp_thread(void *p1, void *p2, void *p3)
 			if (i2s_trigger(i2s_dev, I2S_DIR_BOTH, I2S_TRIGGER_DROP) < 0) {
 				(void)i2s_trigger(i2s_dev, I2S_DIR_BOTH, I2S_TRIGGER_PREPARE);
 			}
+			for (uint32_t s = 0U; s < ARRAY_SIZE(mic_hpf); s++) {
+				mic_hpf[s].z1 = 0.0f;
+				mic_hpf[s].z2 = 0.0f;
+			}
+			memset(rx_prev_tail, 0, sizeof(rx_prev_tail));
 			(void)start_i2s_duplex();
 			k_sleep(K_MSEC(backoff_ms));
 			backoff_ms = MIN(backoff_ms * 2U, 1000U);
@@ -465,11 +774,27 @@ static void audio_dsp_thread(void *p1, void *p2, void *p3)
 		const int16_t *rx_stereo = (const int16_t *)rx_blk;
 
 		for (uint32_t i = 0U; i < AUDIO_BLOCK_FRAMES; i++) {
-			dsp_mono_rx[i] = rx_stereo[i * 2U];
+			rx_work[i] = (float)rx_stereo[i * 2U];
+		}
+		rx_conceal_block_step(rx_work, AUDIO_BLOCK_FRAMES);
+
+		for (uint32_t i = 0U; i < AUDIO_BLOCK_FRAMES; i++) {
+			float y = biquad_run(&mic_hpf[0], rx_work[i]);
+
+			y = biquad_run(&mic_hpf[1], y);
+			y += (y >= 0.0f) ? 0.5f : -0.5f;
+			if (y > 32767.0f) {
+				y = 32767.0f;
+			} else if (y < -32768.0f) {
+				y = -32768.0f;
+			}
+			dsp_mono_rx[i] = (int16_t)y;
 		}
 		k_mem_slab_free(&i2s_rx_slab, rx_blk);
 
 		/* Record mic samples into PSRAM when recording is armed */
+		bool rec_full = false;
+
 		k_mutex_lock(&audio_lock, K_FOREVER);
 		if (g_aud.recording) {
 			uint32_t avail = AUDIO_REC_MAX_SAMPLES - g_aud.rec_samples;
@@ -482,6 +807,7 @@ static void audio_dsp_thread(void *p1, void *p2, void *p3)
 			}
 			if (g_aud.rec_samples >= AUDIO_REC_MAX_SAMPLES) {
 				g_aud.recording = false;
+				rec_full = true;
 				app_mark_ui_dirty();
 			}
 		}
@@ -491,6 +817,9 @@ static void audio_dsp_thread(void *p1, void *p2, void *p3)
 		bool cur_rec = g_aud.recording;
 		uint8_t cur_vol = g_aud.volume;
 		k_mutex_unlock(&audio_lock);
+		if (rec_full) {
+			k_work_submit(&rec_norm_work);
+		}
 
 		generate_tx_block(dsp_mono_tx, dsp_mono_rx);
 
@@ -528,6 +857,9 @@ K_THREAD_DEFINE(audio_dsp_tid, AUDIO_THREAD_STACK, audio_dsp_thread,
 int audio_dsp_init(void)
 {
 	fft_init_tables();
+	biquad_hpf_init(&mic_hpf[0], (float)AUDIO_SAMPLE_RATE_HZ, AUDIO_MIC_HPF_HZ, 0.54119610f);
+	biquad_hpf_init(&mic_hpf[1], (float)AUDIO_SAMPLE_RATE_HZ, AUDIO_MIC_HPF_HZ, 1.30656296f);
+	k_work_init(&rec_norm_work, rec_normalize_handler);
 
 	pa_ctrl_ready = gpio_is_ready_dt(&pa_ctrl);
 	if (pa_ctrl_ready) {
@@ -639,18 +971,32 @@ void audio_dsp_pause_toggle(void)
 void audio_dsp_stop(void)
 {
 	k_mutex_lock(&audio_lock, K_FOREVER);
+	bool was_recording = g_aud.recording;
+
 	g_aud.playing = false;
 	g_aud.paused = false;
 	g_aud.recording = false;
 	g_aud.song_pos = 0U;
 	k_mutex_unlock(&audio_lock);
+	if (was_recording) {
+		k_work_submit(&rec_norm_work);
+	}
 	codec_hw_dirty = true;
 	app_mark_ui_dirty();
 }
 
 void audio_dsp_set_record(bool enable)
 {
+	bool was_recording;
+
+	if (enable) {
+		struct k_work_sync sync;
+
+		/* Wait for a running normalization so it cannot scale the new take. */
+		(void)k_work_cancel_sync(&rec_norm_work, &sync);
+	}
 	k_mutex_lock(&audio_lock, K_FOREVER);
+	was_recording = g_aud.recording;
 	if (enable) {
 		g_aud.rec_samples = 0U;
 		g_aud.song_pos = 0U;
@@ -659,6 +1005,9 @@ void audio_dsp_set_record(bool enable)
 		g_aud.recording = false;
 	}
 	k_mutex_unlock(&audio_lock);
+	if (!enable && was_recording) {
+		k_work_submit(&rec_norm_work);
+	}
 	codec_hw_dirty = true;
 	app_mark_ui_dirty();
 }

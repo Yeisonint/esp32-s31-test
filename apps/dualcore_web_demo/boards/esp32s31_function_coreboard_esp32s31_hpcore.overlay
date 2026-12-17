@@ -111,7 +111,7 @@
 		compatible = "everest,es8311";
 		reg = <0x18>;
 		everest,mono-dac-source = "left";
-		everest,mic-pga-gain-db = <18>;
+		everest,mic-pga-gain-db = <24>;
 	};
 };
 

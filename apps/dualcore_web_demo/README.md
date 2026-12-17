@@ -19,6 +19,7 @@ Dual-core Zephyr application (`hpcore` + `lpcore` via sysbuild and MCUboot) comb
 - **WS2812 RGB LED (`GPIO60`, RMT `led-strip`)**: Supports `Off`, `Solid` (custom RGB color), `VU Meter` (driven by live `fft_db`), and `Status` (recording blink red, BLE cyan, Ethernet+IP green, waiting amber) with `5–100%` brightness control.
 - **SRAM & PSRAM layout**: Internal SRAM keeps only DMA- and ISR-critical memory (I2S `rx_slab`/`tx_slab`, Ethernet DMA descriptors/buffers, kernel thread stacks). All large audio/FFT/HTTP buffers, the shadow framebuffer, CPU-only `.bss` libraries (LVGL, net, Bluetooth host/common, mbedTLS/PSA, zvfs, fs, input) and, through `CONFIG_SOC_FAMILY_ESPRESSIF_SPIRAM_NET_ALLOC` (local Zephyr patch `patches/zephyr/0002-*.patch`, applied by `scripts/build.sh`), the `net_buf`/`net_pkt` pools and network thread stacks live in the 16 MB PSRAM. This restores the tuned network budget (48/40 RX/TX net_bufs, 40 KiB TCP window) at ~83.6% internal SRAM. Ethernet DMA RX buffers stay at 12: they are initialized `DRAM_ATTR` data loaded by MCUboot, and 30 buffers grow the DRAM load segment past `0x2f03f250`, overwriting the running bootloader so the board hangs at boot. `CONFIG_NET_ZPERF` stays disabled.
 - **Render & audio timing**: PSRAM runs at 80 MHz. The ILI9341 LVGL draw buffer is an app-owned 8-line (3840 B) buffer in internal SRAM, and `tft_ui` only touches labels, styles and FFT bars whose values changed, which cut the LVGL thread from ~69% to ~23% of CPU0. I2S0 uses 8-block RX/TX slabs and driver queues, a 10 ms empty-TX deferral, and keeps the TX queue topped up to 4 blocks independently of RX, because the driver's per-block DMA restart makes RX slightly slower than TX and a 1:1 RX/TX loop underruns every few seconds.
+- **Mic pipeline**: ES8311 PGA at 24 dB, then per block: concealment of the step left by the driver's RX DMA re-arm gap (index 2 of each 512-frame block, 1 ms linear-prediction ramp), a 4th-order 200 Hz Butterworth high-pass (mains hum harmonics), FFT/recording. A finished recording is peak-normalized to -1 dBFS (max +24 dB) and noise-gated (-20 dB below the 20th-percentile floor + 10 dB) on the system workqueue.
 
 ## TFT Signal Integrity
 
@@ -44,6 +45,18 @@ Dual-core Zephyr application (`hpcore` + `lpcore` via sysbuild and MCUboot) comb
 | `/api/oled/text` | `POST` | Display up to 3 custom text lines on the 128x32 SSD1306 OLED |
 | `/api/oled/reset` | `POST` | Restore the live IP / FFT Peak / LP+CPU summary view on the OLED |
 | `/api/eth/ping` | `POST` | Trigger an immediate ICMP echo request to the DHCPv4 gateway |
+
+### Sending audio from a PC (`scripts/send_audio.py`)
+
+`scripts/send_audio.py` uses `ffmpeg` to turn any audio/video file, or a synthesized signal, into the
+48 kHz mono s16le PCM the board plays, and sends it over the HTTP API above (song upload up to 43.69 s,
+or paced live stream). Use `--dry-run` to decode only and `--save-pcm PATH` to keep the PCM.
+
+```bash
+python3 scripts/send_audio.py music.mp3 --start 30 --duration 40       # song upload to PSRAM
+python3 scripts/send_audio.py movie.mkv --mode stream --gain-db 3      # paced live stream
+python3 scripts/send_audio.py --synth sweep --duration 5 --host 192.168.1.100
+```
 
 ## Build and Flash
 
