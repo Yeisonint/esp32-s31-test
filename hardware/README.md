@@ -10,6 +10,8 @@ This directory documents the development board, external display modules, refere
 | **WeAct Studio 2.8" TFT-LCD Module** | Primary color SPI TFT + XPT2046 touch (`240×320`, `SB1–SB3` soldered) | [WeActStudio.TFT-LCD-Module](https://github.com/WeActStudio/WeActStudio.TFT-LCD-Module) | [weact-tft-lcd-module.md](./weact-tft-lcd-module.md) |
 | **SSD1306 OLED Display** | Secondary monochrome I2C OLED (`128×32`, `&i2c1`) | Solomon Systech SSD1306 | [ssd1306-oled-128x32.md](./ssd1306-oled-128x32.md) |
 
+A parametric press-fit enclosure (CadQuery) lives in [`hardware/enclosure/`](./enclosure/).
+
 Reference photos and diagrams are stored under [`hardware/images/`](./images/).
 
 ## Confirmed Bench Wiring Summary
