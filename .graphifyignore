@@ -1,0 +1,13 @@
+# Paths coding agents and code graphs must not read or index.
+# Keep in sync: .aiexclude, .geminiignore, .graphifyignore, .claude/settings.json (deny).
+# zephyr/ is intentionally readable (targeted, read-only).
+build/
+build*/
+.venv/
+modules/
+bootloader/
+graphify-out/
+**/generated/
+*.map
+*.elf
+*.bin

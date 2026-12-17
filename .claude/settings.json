@@ -7,11 +7,12 @@
     "deny": [
       "Read(./build/**)",
       "Read(./.venv/**)",
-      "Read(./zephyr/**)",
       "Read(./modules/**)",
       "Read(./bootloader/**)",
       "Read(**/*.map)",
-      "Read(**/*.elf)"
+      "Read(**/*.elf)",
+      "Read(./apps/**/generated/**)",
+      "Read(**/*.bin)"
     ]
   },
   "hooks": {

@@ -24,9 +24,16 @@ Other providers: pick the closest equivalent (`large` = top reasoning, `medium` 
   builds to verify. Stops and reports if a spec is ambiguous or the same failure repeats twice.
 - **`Explore` (`small`)**: fast file/symbol lookup, collecting build/command output, and mechanical edits.
 
-## Multi-model quota usage (Antigravity)
+## Quota budget (all agents and providers)
 
-Make full use of all model quotas available on the user's Google Antigravity account (Claude, GPT, and Gemini), rather than burning only Gemini quota:
+Quota is finite and shared across sessions. Never try to "use up" or balance quotas across models.
 
-- **In `/teamwork` (`/swarm`) sessions**: Run `swarm(action="models", all=true)` and distribute workers across Claude, GPT, and Gemini models available on the account — e.g., pin implementation, debugging, or cross-check review workers to Claude/GPT models while keeping mechanical/search workers on lighter Gemini tiers (`flash_lite` / `flash`), and rotate models via `swarm(action="model")` if any quota bucket runs low.
-- **In normal single-agent chats**: `invoke_subagent` and `run_workflow` only accept tier aliases (`inherit`, `flash_lite`, `flash`, `pro`) and cannot switch the session to Claude or GPT programmatically. Use `flash_lite`/`flash` for mechanical or doc-comment passes to save main-model quota, and remind the user when switching the Antigravity Model Selector to Claude/GPT (or starting `/teamwork`) will better balance their Google Antigravity quotas.
+- Default to the cheapest tier that can do the job: `small` for search and mechanical work, `medium`
+  for code, `large` only for planning, review, and hard bugs.
+- No multi-agent swarms, parallel workers, or workflows unless the user asks for them in that request.
+- One task per conversation. Start a new conversation for each new feature or unrelated topic;
+  never continue a long history just to keep context.
+- Split large requests into phases (one feature each) with a build check per phase. Stop and report
+  after the phase instead of chaining the next one.
+- Stop and report when the same build or test failure repeats twice, or after about 40 tool steps
+  without reaching the phase goal.
