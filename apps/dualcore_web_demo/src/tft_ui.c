@@ -562,90 +562,137 @@ void tft_ui_set_touch_sample(int32_t x, int32_t y, bool pressed)
 	g_touch_pressed = pressed;
 }
 
+/**
+ * @brief Set a label text only when it differs from the current one.
+ *
+ * @param lbl LVGL label object.
+ * @param txt New text.
+ */
+static void label_set_if_changed(lv_obj_t *lbl, const char *txt)
+{
+	if (strcmp(lv_label_get_text(lbl), txt) != 0) {
+		lv_label_set_text(lbl, txt);
+	}
+}
+
 static void refresh_tft(const struct app_status_snapshot *s)
 {
 	char buf[96];
 	size_t i;
+	static int32_t prev_dot_x = -1;
+	static int32_t prev_dot_y = -1;
+	static bool prev_dot_shown;
+	static int8_t prev_link = -1;
+	static int8_t prev_ping = -1;
+	static int32_t prev_bh[FFT_NUM_BINS];
+	static uint32_t prev_col[FFT_NUM_BINS];
 
 	snprintf(buf, sizeof(buf), "S31 | C:%u.%u%% %uFPS",
 		 s->cpu0_load_pct / 10U, s->cpu0_load_pct % 10U, s->fps);
-	lv_label_set_text(hdr_status_lbl, buf);
+	label_set_if_changed(hdr_status_lbl, buf);
 
 	if (s->touch_pressed) {
-		lv_obj_set_pos(touch_dot,
-			       CLAMP(s->touch_x - 4, 0, (int32_t)TFT_WIDTH - 8),
-			       CLAMP(s->touch_y - 4, 0, (int32_t)TFT_HEIGHT - 8));
-		lv_obj_set_hidden(touch_dot, false);
-	} else {
+		int32_t dx = CLAMP(s->touch_x - 4, 0, (int32_t)TFT_WIDTH - 8);
+		int32_t dy = CLAMP(s->touch_y - 4, 0, (int32_t)TFT_HEIGHT - 8);
+
+		if (dx != prev_dot_x || dy != prev_dot_y) {
+			lv_obj_set_pos(touch_dot, dx, dy);
+			prev_dot_x = dx;
+			prev_dot_y = dy;
+		}
+		if (!prev_dot_shown) {
+			lv_obj_set_hidden(touch_dot, false);
+			prev_dot_shown = true;
+		}
+	} else if (prev_dot_shown) {
 		lv_obj_set_hidden(touch_dot, true);
+		prev_dot_shown = false;
 	}
 
 	if (g_active_tab == 0U) {
 		if (s->link_up) {
-			lv_obj_set_style_text_color(sys_link_lbl, lv_color_hex(0x4ADE80), 0);
+			if (prev_link != 1) {
+				lv_obj_set_style_text_color(sys_link_lbl, lv_color_hex(0x4ADE80), 0);
+				prev_link = 1;
+			}
 			snprintf(buf, sizeof(buf), "Link: UP %s", s->speed_str);
 		} else {
-			lv_obj_set_style_text_color(sys_link_lbl, lv_color_hex(0xF87171), 0);
+			if (prev_link != 0) {
+				lv_obj_set_style_text_color(sys_link_lbl, lv_color_hex(0xF87171), 0);
+				prev_link = 0;
+			}
 			snprintf(buf, sizeof(buf), "Link: DOWN");
 		}
-		lv_label_set_text(sys_link_lbl, buf);
+		label_set_if_changed(sys_link_lbl, buf);
 
 		snprintf(buf, sizeof(buf), "IP: %s", s->ip_str[0] ? s->ip_str : "pending");
-		lv_label_set_text(sys_ip_lbl, buf);
+		label_set_if_changed(sys_ip_lbl, buf);
 
 		snprintf(buf, sizeof(buf), "LP:%u %s | %s", s->lp_heartbeats,
 			 s->lp_wdt_alert ? "WDT!" : "OK",
 			 s->smp_supported ? "SMP" : "1xHP");
-		lv_label_set_text(sys_lp_lbl, buf);
+		label_set_if_changed(sys_lp_lbl, buf);
 
 		snprintf(buf, sizeof(buf), "CPU:%u.%u%% FPS:%u FFT:%uus",
 			 s->cpu0_load_pct / 10U, s->cpu0_load_pct % 10U,
 			 s->fps, s->fft_us);
-		lv_label_set_text(sys_cpu_lbl, buf);
+		label_set_if_changed(sys_cpu_lbl, buf);
 
 		snprintf(buf, sizeof(buf), "RAM:%u/%uK PS:%u/%uK",
 			 s->sram_used_bytes / 1024U, s->sram_total_bytes / 1024U,
 			 s->psram_used_bytes / 1024U, s->psram_total_bytes / 1024U);
-		lv_label_set_text(sys_mem_lbl, buf);
+		label_set_if_changed(sys_mem_lbl, buf);
 
 		if (s->ping_ok > 0U || s->ping_fail > 0U) {
-			lv_obj_set_style_text_color(sys_ping_lbl, lv_color_hex(0x4ADE80), 0);
+			if (prev_ping != 1) {
+				lv_obj_set_style_text_color(sys_ping_lbl, lv_color_hex(0x4ADE80), 0);
+				prev_ping = 1;
+			}
 			snprintf(buf, sizeof(buf), "GW:%lldms ok:%u err:%u",
 				 (long long)s->last_rtt_ms, s->ping_ok, s->ping_fail);
 		} else {
-			lv_obj_set_style_text_color(sys_ping_lbl, lv_color_hex(0xFFD166), 0);
+			if (prev_ping != 0) {
+				lv_obj_set_style_text_color(sys_ping_lbl, lv_color_hex(0xFFD166), 0);
+				prev_ping = 0;
+			}
 			snprintf(buf, sizeof(buf), "Ping: waiting DHCP");
 		}
-		lv_label_set_text(sys_ping_lbl, buf);
+		label_set_if_changed(sys_ping_lbl, buf);
 
 		snprintf(buf, sizeof(buf), "Touch:%s (%ld,%ld) B:%u",
 			 s->touch_pressed ? "DN" : "UP",
 			 (long)s->touch_x, (long)s->touch_y, s->boot_btn_count);
-		lv_label_set_text(sys_touch_lbl, buf);
-		lv_label_set_text(sys_msg_lbl, s->tft_msg[0] ? s->tft_msg : "(cleared)");
+		label_set_if_changed(sys_touch_lbl, buf);
+		label_set_if_changed(sys_msg_lbl, s->tft_msg[0] ? s->tft_msg : "(cleared)");
 	} else if (g_active_tab == 1U) {
 		int16_t abs_db = (s->fft_db < 0) ? -s->fft_db : s->fft_db;
 
 		snprintf(buf, sizeof(buf), "Peak:%uHz %s%d.%ddB",
 			 s->fft_peak_hz, (s->fft_db < 0) ? "-" : "",
 			 abs_db / 10, abs_db % 10);
-		lv_label_set_text(fft_peak_lbl, buf);
+		label_set_if_changed(fft_peak_lbl, buf);
 
 		snprintf(buf, sizeof(buf), "Rec:%u.%us  FFT:%uus",
 			 s->rec_samples / AUDIO_SAMPLE_RATE_HZ,
 			 ((s->rec_samples % AUDIO_SAMPLE_RATE_HZ) * 10U) / AUDIO_SAMPLE_RATE_HZ,
 			 s->fft_us);
-		lv_label_set_text(fft_info_lbl, buf);
-		lv_label_set_text(fft_rec_btn_lbl, s->audio_recording ? "REC*" : "REC");
+		label_set_if_changed(fft_info_lbl, buf);
+		label_set_if_changed(fft_rec_btn_lbl, s->audio_recording ? "REC*" : "REC");
 
 		for (i = 0U; i < FFT_NUM_BINS; i++) {
 			int32_t mag = CLAMP((int32_t)s->fft_bins[i], 0, 100);
 			int32_t bh = MAX(3, (mag * 138) / 100);
 			uint32_t col = (mag > 75) ? 0xF87171 : ((mag > 45) ? 0xFFD166 : 0x00E5FF);
 
-			lv_obj_set_pos(fft_bars[i], 10 + (int32_t)(i * 6U), 148 - bh);
-			lv_obj_set_height(fft_bars[i], bh);
-			lv_obj_set_style_bg_color(fft_bars[i], lv_color_hex(col), 0);
+			if (bh != prev_bh[i]) {
+				lv_obj_set_pos(fft_bars[i], 10 + (int32_t)(i * 6U), 148 - bh);
+				lv_obj_set_height(fft_bars[i], bh);
+				prev_bh[i] = bh;
+			}
+			if (col != prev_col[i]) {
+				lv_obj_set_style_bg_color(fft_bars[i], lv_color_hex(col), 0);
+				prev_col[i] = col;
+			}
 		}
 	} else if (g_active_tab == 2U) {
 		snprintf(buf, sizeof(buf), "Audio:%s%s  Err:%u/%u",
@@ -653,26 +700,26 @@ static void refresh_tft(const struct app_status_snapshot *s)
 			 (s->audio_paused ? "PAUSED" : (s->audio_playing ? "PLAY" : "STOP")),
 			 s->audio_recording ? "+REC" : "",
 			 s->audio_rx_err, s->audio_tx_err);
-		lv_label_set_text(aud_state_lbl, buf);
+		label_set_if_changed(aud_state_lbl, buf);
 
 		snprintf(buf, sizeof(buf), "Src:%s  Song:%s",
 			 src_short_name(s->audio_src),
 			 s->song_name[0] ? s->song_name : "-");
-		lv_label_set_text(aud_src_lbl, buf);
+		label_set_if_changed(aud_src_lbl, buf);
 
 		snprintf(buf, sizeof(buf), "Vol: %u%%", s->audio_volume);
-		lv_label_set_text(aud_vol_lbl, buf);
+		label_set_if_changed(aud_vol_lbl, buf);
 
 		snprintf(buf, sizeof(buf), "Mic: %u%%", s->audio_mic_gain);
-		lv_label_set_text(aud_mic_lbl, buf);
+		label_set_if_changed(aud_mic_lbl, buf);
 
-		lv_label_set_text(aud_mute_lbl, s->audio_muted ? "MUTE: ON" : "MUTE: OFF");
-		lv_label_set_text(aud_out_lbl,
+		label_set_if_changed(aud_mute_lbl, s->audio_muted ? "MUTE: ON" : "MUTE: OFF");
+		label_set_if_changed(aud_out_lbl,
 				  (s->audio_out == AUDIO_OUT_OFF) ? "OUT: OFF" : "OUT: SPK");
 	} else {
 		snprintf(buf, sizeof(buf), "WS2812:%s  B:%u%%",
 			 led_mode_name(s->led_mode), s->led_brightness);
-		lv_label_set_text(led_state_lbl, buf);
+		label_set_if_changed(led_state_lbl, buf);
 
 		if (s->bt_connected) {
 			snprintf(buf, sizeof(buf), "BLE: %s",
@@ -686,7 +733,7 @@ static void refresh_tft(const struct app_status_snapshot *s)
 		} else {
 			snprintf(buf, sizeof(buf), "BLE: Unavailable");
 		}
-		lv_label_set_text(bt_state_lbl, buf);
+		label_set_if_changed(bt_state_lbl, buf);
 
 		for (i = 0U; i < BT_UI_ROWS; i++) {
 			if (i < s->bt_dev_count) {
@@ -697,7 +744,7 @@ static void refresh_tft(const struct app_status_snapshot *s)
 				g_bt_row_mac[i][sizeof(g_bt_row_mac[i]) - 1U] = '\0';
 				g_bt_row_type[i] = s->bt_devs[i].addr_type;
 				snprintf(buf, sizeof(buf), "%.18s (%d)", nm, s->bt_devs[i].rssi);
-				lv_label_set_text(bt_dev_lbls[i], buf);
+				label_set_if_changed(bt_dev_lbls[i], buf);
 				lv_obj_set_hidden(bt_dev_btns[i], false);
 			} else {
 				g_bt_row_mac[i][0] = '\0';
@@ -715,24 +762,24 @@ static void refresh_oled(const struct app_status_snapshot *s)
 
 	if (s->oled_custom_mode) {
 		for (i = 0U; i < OLED_MAX_LINES; i++) {
-			lv_label_set_text(oled_line_lbls[i], s->oled_lines[i]);
+			label_set_if_changed(oled_line_lbls[i], s->oled_lines[i]);
 		}
 		return;
 	}
 
 	snprintf(line, sizeof(line), "%s",
 		 (s->ip_str[0] != '\0' && s->ip_str[0] != '0') ? s->ip_str : "IP: pending");
-	lv_label_set_text(oled_line_lbls[0], line);
+	label_set_if_changed(oled_line_lbls[0], line);
 
 	snprintf(line, sizeof(line), "%s%uHz -%d.%ddB",
 		 s->audio_recording ? "REC " : "PK:",
 		 s->fft_peak_hz, abs_db / 10, abs_db % 10);
-	lv_label_set_text(oled_line_lbls[1], line);
+	label_set_if_changed(oled_line_lbls[1], line);
 
 	snprintf(line, sizeof(line), "LP:%u C:%u%% %s",
 		 s->lp_heartbeats, s->cpu0_load_pct / 10U,
 		 s->bt_connected ? "BT" : (s->link_up ? "UP" : "DN"));
-	lv_label_set_text(oled_line_lbls[2], line);
+	label_set_if_changed(oled_line_lbls[2], line);
 }
 
 void tft_ui_refresh(const struct app_status_snapshot *snap)

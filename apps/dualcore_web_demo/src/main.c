@@ -139,6 +139,10 @@ static const char *phy_speed_to_str(enum phy_link_speed speed)
 	return "10M";
 }
 
+/* TFT partial draw buffer: 8 RGB565 lines in internal SRAM (single SPI DMA descriptor). */
+static uint8_t tft_draw_buf[TFT_WIDTH * 8U * 2U] __aligned(64);
+BUILD_ASSERT(sizeof(tft_draw_buf) <= 4092U, "TFT draw buffer must fit one SPI DMA descriptor");
+
 /**
  * @brief Copy flushed LVGL regions into the PSRAM shadow framebuffer and write to ILI9341.
  *
@@ -720,6 +724,8 @@ int main(void)
 
 	if (tft_disp != NULL) {
 		lv_display_set_flush_cb(tft_disp, tft_mirror_flush_cb);
+		lv_display_set_buffers(tft_disp, tft_draw_buf, NULL, sizeof(tft_draw_buf),
+				       LV_DISPLAY_RENDER_MODE_PARTIAL);
 	}
 
 	if (oled_ok) {

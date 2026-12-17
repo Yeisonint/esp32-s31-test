@@ -27,9 +27,12 @@ static const struct gpio_dt_spec pa_ctrl =
 static const struct device *const es8311_dev = DEVICE_DT_GET(DT_NODELABEL(es8311));
 static const struct device *const i2s_dev = DEVICE_DT_GET(DT_NODELABEL(i2s0));
 
+#define AUDIO_I2S_BLOCKS      8U
+#define AUDIO_TX_TARGET_DEPTH (AUDIO_I2S_BLOCKS / 2U)
+
 /* DMA-capable internal SRAM slab pools (2048 B per block, 64-byte aligned) */
-K_MEM_SLAB_DEFINE_STATIC(i2s_rx_slab, AUDIO_BLOCK_BYTES, 4, 64);
-K_MEM_SLAB_DEFINE_STATIC(i2s_tx_slab, AUDIO_BLOCK_BYTES, 4, 64);
+K_MEM_SLAB_DEFINE_STATIC(i2s_rx_slab, AUDIO_BLOCK_BYTES, AUDIO_I2S_BLOCKS, 64);
+K_MEM_SLAB_DEFINE_STATIC(i2s_tx_slab, AUDIO_BLOCK_BYTES, AUDIO_I2S_BLOCKS, 64);
 
 /* Large PCM and DSP buffers placed in external PSRAM */
 static int16_t __attribute__((section(".ext_ram.bss"))) rec_pcm_buf[AUDIO_REC_MAX_SAMPLES];
@@ -338,7 +341,7 @@ static void generate_tx_block(int16_t *out_mono, const int16_t *mic_mono)
  */
 static int start_i2s_duplex(void)
 {
-	for (int i = 0; i < 3; i++) {
+	for (uint32_t i = 0U; i < AUDIO_I2S_BLOCKS / 2U; i++) {
 		void *tx_blk = NULL;
 
 		if (k_mem_slab_alloc(&i2s_tx_slab, &tx_blk, K_NO_WAIT) != 0) {
@@ -351,6 +354,54 @@ static int start_i2s_duplex(void)
 		}
 	}
 	return i2s_trigger(i2s_dev, I2S_DIR_BOTH, I2S_TRIGGER_START);
+}
+
+/**
+ * @brief Count TX blocks currently queued in the driver or in DMA.
+ * @return Number of TX slab blocks in use.
+ */
+static uint32_t tx_blocks_in_flight(void)
+{
+	return AUDIO_I2S_BLOCKS - k_mem_slab_num_free_get(&i2s_tx_slab);
+}
+
+/**
+ * @brief Queue one stereo TX block built from dsp_mono_tx (or silence).
+ * @param to_speaker True to duplicate dsp_mono_tx to both channels, false for zeros.
+ * @return true if the block was queued, false on allocation or write failure.
+ */
+static bool queue_tx_block(bool to_speaker)
+{
+	void *tx_blk = NULL;
+
+	if (k_mem_slab_alloc(&i2s_tx_slab, &tx_blk, K_MSEC(20)) != 0) {
+		k_mutex_lock(&audio_lock, K_FOREVER);
+		g_aud.tx_err++;
+		k_mutex_unlock(&audio_lock);
+		return false;
+	}
+
+	int16_t *tx_stereo = (int16_t *)tx_blk;
+
+	if (to_speaker) {
+		for (uint32_t i = 0U; i < AUDIO_BLOCK_FRAMES; i++) {
+			int16_t s = dsp_mono_tx[i];
+
+			tx_stereo[i * 2U] = s;
+			tx_stereo[i * 2U + 1U] = s;
+		}
+	} else {
+		memset(tx_stereo, 0, AUDIO_BLOCK_BYTES);
+	}
+
+	if (i2s_write(i2s_dev, tx_blk, AUDIO_BLOCK_BYTES) < 0) {
+		k_mem_slab_free(&i2s_tx_slab, tx_blk);
+		k_mutex_lock(&audio_lock, K_FOREVER);
+		g_aud.tx_err++;
+		k_mutex_unlock(&audio_lock);
+		return false;
+	}
+	return true;
 }
 
 /**
@@ -400,8 +451,9 @@ static void audio_dsp_thread(void *p1, void *p2, void *p3)
 				       fail_streak + 1U);
 			}
 			fail_streak++;
-			(void)i2s_trigger(i2s_dev, I2S_DIR_BOTH, I2S_TRIGGER_DROP);
-			(void)i2s_trigger(i2s_dev, I2S_DIR_BOTH, I2S_TRIGGER_PREPARE);
+			if (i2s_trigger(i2s_dev, I2S_DIR_BOTH, I2S_TRIGGER_DROP) < 0) {
+				(void)i2s_trigger(i2s_dev, I2S_DIR_BOTH, I2S_TRIGGER_PREPARE);
+			}
 			(void)start_i2s_duplex();
 			k_sleep(K_MSEC(backoff_ms));
 			backoff_ms = MIN(backoff_ms * 2U, 1000U);
@@ -454,32 +506,18 @@ static void audio_dsp_thread(void *p1, void *p2, void *p3)
 		}
 
 		/* Queue stereo TX block to ES8311 DAC via I2S0 */
-		void *tx_blk = NULL;
+		bool to_speaker = cur_play &&
+				  (cur_out == AUDIO_OUT_SPEAKER || cur_out == AUDIO_OUT_BOTH);
 
-		if (k_mem_slab_alloc(&i2s_tx_slab, &tx_blk, K_MSEC(20)) == 0) {
-			int16_t *tx_stereo = (int16_t *)tx_blk;
+		(void)queue_tx_block(to_speaker);
 
-			if (cur_play && (cur_out == AUDIO_OUT_SPEAKER || cur_out == AUDIO_OUT_BOTH)) {
-				for (uint32_t i = 0U; i < AUDIO_BLOCK_FRAMES; i++) {
-					int16_t s = dsp_mono_tx[i];
-
-					tx_stereo[i * 2U] = s;
-					tx_stereo[i * 2U + 1U] = s;
-				}
-			} else {
-				memset(tx_stereo, 0, AUDIO_BLOCK_BYTES);
+		/* Top up the TX queue: the driver consumes slightly faster than RX arrives */
+		for (uint32_t n = 0U; n < AUDIO_TX_TARGET_DEPTH &&
+		     tx_blocks_in_flight() < AUDIO_TX_TARGET_DEPTH; n++) {
+			generate_tx_block(dsp_mono_tx, dsp_mono_rx);
+			if (!queue_tx_block(to_speaker)) {
+				break;
 			}
-
-			if (i2s_write(i2s_dev, tx_blk, AUDIO_BLOCK_BYTES) < 0) {
-				k_mem_slab_free(&i2s_tx_slab, tx_blk);
-				k_mutex_lock(&audio_lock, K_FOREVER);
-				g_aud.tx_err++;
-				k_mutex_unlock(&audio_lock);
-			}
-		} else {
-			k_mutex_lock(&audio_lock, K_FOREVER);
-			g_aud.tx_err++;
-			k_mutex_unlock(&audio_lock);
 		}
 	}
 }
