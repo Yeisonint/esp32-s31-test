@@ -1,0 +1,5 @@
+# Enclosure model, checks and previews (VTK comes with cadquery)
+cadquery==2.8.0
+# Only for measure.py on DXF files
+ezdxf==1.4.5
+matplotlib==3.11.2
