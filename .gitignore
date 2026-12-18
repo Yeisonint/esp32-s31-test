@@ -9,4 +9,3 @@ __pycache__/
 *.pyc
 
 # Generated enclosure models (hardware/enclosure/enclosure.py)
-hardware/enclosure/out/

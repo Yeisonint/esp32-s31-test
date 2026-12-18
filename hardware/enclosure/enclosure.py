@@ -17,6 +17,7 @@ Parts (PLA, no supports):
   - deck.stl      top plate with TFT, OLED, speaker and the open access window (exported face down)
   - post.stl      column with a tapered pin on each end (print POST_COUNT of them, standing up)
   - fit_test.stl  small coupon to tune the pin/socket fit before printing the large parts
+  - oled_test.stl the OLED holder alone, to check the module before printing the deck
   - enclosure_assembly.step  everything assembled, with placeholder solids for the hardware
 
 Coordinates: millimetres, Z up from the bed. Board features are written in the board frame of the
@@ -34,11 +35,11 @@ import cadquery as cq
 # ---------------------------------------------------------------- fits (PLA, Ender 3 V3)
 CLEAR = 0.3                   # clearance per side for pockets around purchased parts
 POST_SOCKET_D = 4.0           # M4 sockets in base and deck
-POST_PIN_D = 3.7              # post pin diameter at the shoulder (socket minus 0.3)
-POST_PIN_TIP_D = 3.4          # post pin diameter at the free end
+POST_PIN_D = 3.9              # post pin diameter at the shoulder (3.7 was slightly loose)
+POST_PIN_TIP_D = 3.6          # post pin diameter at the free end
 POST_PIN_L = 4.0
-BOARD_PIN_D = 2.8             # pins for the M3 board holes
-BOARD_PIN_TIP_D = 2.6
+BOARD_PIN_D = 3.2             # pins for the M3 board holes, light press fit (2.8 was loose)
+BOARD_PIN_TIP_D = 2.8
 
 # ---------------------------------------------------------------- CoreBoard (board frame, from the DXF)
 BOARD_W, BOARD_H, BOARD_T = 65.0, 55.0, 1.6
@@ -108,13 +109,16 @@ TFT_PIN_D = 2.9               # the module holes are 3.2 mm (M3), an M4 pin does
 TFT_POS = (-62.0, -19.2)      # PCB front-left corner
 TFT_WIN_MARGIN = 1.5          # window = glass minus this per side
 
-# OLED 0.91" (measured by the user: PCB 38 x 12, display 32 x 12)
-OLED_W, OLED_H, OLED_T = 38.0, 12.0, 2.8     # PCB size, PCB + glass thickness (typical)
+# OLED 0.91" 128x32 I2C, 4-pin header on one short end. The holder is symmetric, so the module
+# fits with the header on either side (pick the one that shows the text upright).
+OLED_W, OLED_H, OLED_PCB_T = 38.0, 12.0, 1.2
+OLED_T = 4.0                  # glass face to the parts behind the PCB (user)
+OLED_FACE_T = 1.4             # glass face to PCB front
 OLED_CLEAR = 0.4              # pocket clearance per side
-OLED_WIN = (32.0, 10.6)       # 0.7 mm ledge on the long sides carries the glass
-OLED_WIN_OFF = 2.0            # display centre offset from the PCB centre (header on the left)
+OLED_WIN = (27.0, 10.0)       # lit area is 22.4 x 5.6; the 30 x 11.5 glass rests on the edges
 OLED_CENTER = (31.0, -11.6)
 OLED_RIB_R = 0.5              # crush ribs on the long sides
+OLED_RELIEF = (16.2, 5.4, 1.0)  # recess for the solder joints: from |x|, half width, depth
 
 # Speaker 40 mm (2 W 4 ohm)
 SPK_D = 40.0
@@ -220,17 +224,21 @@ def make_deck() -> cq.Workplane:
         deck = deck.union(_cyl(6.0, tx + hx, ty + hy, z - so_h, z))
         deck = deck.union(pin.translate((tx + hx, ty + hy, z - so_h)))
 
-    # OLED: pocket with crush ribs on the long sides + window over the whole display
+    # OLED: pocket with crush ribs on the long sides, window and solder recess at both ends
     ox, oy = OLED_CENTER
     pw, ph, wall_h = OLED_W + 2 * OLED_CLEAR, OLED_H + 2 * OLED_CLEAR, OLED_T + 1.2
     deck = deck.union(cq.Workplane("XY").rect(pw + 3.2, ph + 3.2).rect(pw, ph).extrude(wall_h)
                       .translate((ox, oy, z - wall_h)))
     for dx in (-12.0, 12.0):
         for side in (-1, 1):
-            deck = deck.union(_cyl(2 * OLED_RIB_R, ox + dx, oy + side * ph / 2, z - wall_h, z))
-    wx = ox + OLED_WIN_OFF
-    deck = deck.cut(_box(wx - OLED_WIN[0] / 2, oy - OLED_WIN[1] / 2,
-                         wx + OLED_WIN[0] / 2, oy + OLED_WIN[1] / 2, z - 0.01, top + 1))
+            # ribs stop at the PCB: they must not press on the glass edge
+            deck = deck.union(_cyl(2 * OLED_RIB_R, ox + dx, oy + side * ph / 2,
+                                   z - wall_h, z - OLED_FACE_T))
+    deck = deck.cut(_box(ox - OLED_WIN[0] / 2, oy - OLED_WIN[1] / 2,
+                         ox + OLED_WIN[0] / 2, oy + OLED_WIN[1] / 2, z - 0.01, top + 1))
+    rx, ry, depth = OLED_RELIEF
+    for side in (-1, 1):
+        deck = deck.cut(_box(ox + side * rx, oy - ry, ox + side * pw / 2, oy + ry, z - 0.01, z + depth))
 
     # speaker: friction ring with three crush ribs + grille
     sx, sy = SPK_CENTER
@@ -249,18 +257,42 @@ def make_deck() -> cq.Workplane:
 
 
 def make_fit_test() -> cq.Workplane:
-    """Coupon: sockets POST_SOCKET_D -0.1 / 0 / +0.1 / +0.2 (1-4 notches), a board pin, a post stub."""
+    """Coupon: post sockets and board pins in several sizes (count the notches) + a post stub.
+
+    Sockets, 1-4 notches: POST_SOCKET_D -0.1 / 0 / +0.1 / +0.2. Board pins, 1-3 notches:
+    BOARD_PIN_D -0.2 / -0.1 / 0. The loose stub carries the real post pin, for the sockets only.
+    """
     h = POST_PIN_L + 1.4
-    plate = _box(0, 0, 60, 12, 0, h)
-    for i, delta in enumerate((-0.1, 0.0, 0.1, 0.2)):
-        x = 7.0 + 12.0 * i
+    plate = _box(0, 0, 86, 12, 0, h)
+    xs = [7.0 + 12.0 * i for i in range(7)]
+    for x, delta in zip(xs[:4], (-0.1, 0.0, 0.1, 0.2)):
         plate = plate.cut(_cyl(POST_SOCKET_D + delta, x, 6, 1.0, h))
-        for n in range(i + 1):
+    for x, delta in zip(xs[4:], (-0.2, -0.1, 0.0)):
+        pin = _pin(BOARD_PIN_D + delta, BOARD_PIN_TIP_D, BOARD_T + 0.8)
+        plate = plate.union(pin.translate((x, 6, h)))
+    for x, notches in zip(xs, (1, 2, 3, 4, 1, 2, 3)):
+        for n in range(notches):
             plate = plate.cut(_box(x - 3 + 2 * n, 0, x - 2 + 2 * n, 1, 0, h))
-    plate = plate.union(_pin(BOARD_PIN_D, BOARD_PIN_TIP_D, BOARD_T + 0.8).translate((54.5, 6, h)))
     stub = (cq.Workplane("XY").rect(POST_SIZE, POST_SIZE).extrude(10.0).edges("|Z").fillet(1.0)
             .union(_pin(POST_PIN_D, POST_PIN_TIP_D, POST_PIN_L).translate((0, 0, 10.0))))
     return plate.union(stub.translate((6, 22, 0)))
+
+
+def make_oled(flipped: bool = False) -> dict[str, cq.Workplane]:
+    """OLED module placeholders, header on the left (or on the right when flipped)."""
+    z, (ox, oy) = DECK_UNDER_Z, OLED_CENTER
+    front, back = z - OLED_FACE_T, z - OLED_FACE_T - OLED_PCB_T
+    solids = {
+        "oled_pcb": _box(-19.0, -6.0, 19.0, 6.0, back, front),
+        "oled_glass": _box(-14.0, -6.0, 16.0, 5.5, front, z),
+        "oled_flex": _box(16.0, -5.0, 18.35, 4.0, front, z),
+        "oled_solder": _box(-18.7, -4.8, -16.8, 4.8, front, z + 0.6),
+        "oled_parts": _box(-11.3, -5.6, 4.5, 5.4, z - OLED_T, back),
+        "oled_dupont": _box(-19.0, -5.1, -16.4, 5.1, back - 17.0, back),    # header + plugs
+    }
+    if flipped:
+        solids = {n: s.rotate((0, 0, 0), (0, 0, 1), 180) for n, s in solids.items()}
+    return {n: s.translate((ox, oy, 0)) for n, s in solids.items()}
 
 
 def make_hardware() -> dict[str, cq.Workplane]:
@@ -284,12 +316,7 @@ def make_hardware() -> dict[str, cq.Workplane]:
     gx, gy = tx + TFT_GLASS_OFF[0], ty + TFT_GLASS_OFF[1]
     hw["tft_glass"] = _box(gx, gy, gx + TFT_GLASS_W, gy + TFT_GLASS_H, z - 0.3 - TFT_GLASS_T, z - 0.3)
     hw["tft_p1_dupont"] = _box(tx + 15.3, ty + 77.2, tx + 35.6, ty + 82.3, tz - 22.0, tz)
-    ox, oy = OLED_CENTER
-    hw["oled_pcb"] = _box(ox - OLED_W / 2, oy - OLED_H / 2, ox + OLED_W / 2, oy + OLED_H / 2,
-                          z - OLED_T, z - OLED_T + 1.2)
-    wx = ox + OLED_WIN_OFF
-    hw["oled_glass"] = _box(wx - 16, oy - 6, wx + 16, oy + 6, z - OLED_T + 1.2, z)
-    hw["oled_dupont"] = _box(ox - 18.5, oy - 5.1, ox - 16.0, oy + 5.1, z - OLED_T - 17.0, z - OLED_T)
+    hw.update(make_oled())
     hw["speaker"] = _cyl(SPK_D, *SPK_CENTER, z - 6.0, z)
     return hw
 
@@ -303,16 +330,26 @@ def make_parts() -> dict[str, cq.Workplane]:
     return parts
 
 
+def make_oled_test(deck: cq.Workplane) -> cq.Workplane:
+    """Piece of the deck around the OLED holder, to check the module before printing the deck."""
+    ox, oy = OLED_CENTER
+    hw, hh = OLED_W / 2 + OLED_CLEAR + 1.6, OLED_H / 2 + OLED_CLEAR + 1.6
+    return deck.intersect(_box(ox - hw, oy - hh, ox + hw, oy + hh, 0, DECK_UNDER_Z + DECK_T))
+
+
+def _face_down(shape: cq.Workplane) -> cq.Workplane:
+    """Turn a deck part over for printing: display face on the bed, rotated and not mirrored."""
+    return shape.translate((0, 0, -DECK_UNDER_Z - DECK_T)).rotate((0, 0, 0), (1, 0, 0), 180)
+
+
 def main() -> None:
     """Export the STL files and the assembly STEP."""
     out = Path(sys.argv[1] if len(sys.argv) > 1 else Path(__file__).parent / "out")
     out.mkdir(parents=True, exist_ok=True)
     parts = make_parts()
 
-    # deck printed face down: rotate so the display face is on the bed (no mirroring)
-    deck_print = (parts["deck"].translate((0, 0, -DECK_UNDER_Z - DECK_T))
-                  .rotate((0, 0, 0), (1, 0, 0), 180))
-    stl = {"base": parts["base"], "deck": deck_print, "fit_test": make_fit_test(),
+    stl = {"base": parts["base"], "deck": _face_down(parts["deck"]), "fit_test": make_fit_test(),
+           "oled_test": _face_down(make_oled_test(parts["deck"])),
            "post": make_post().translate((0, 0, POST_PIN_L))}
     for name, shape in stl.items():
         cq.exporters.export(shape, str(out / f"{name}.stl"), tolerance=0.05, angularTolerance=0.1)
@@ -323,7 +360,7 @@ def main() -> None:
     for name, shape in make_hardware().items():
         asm.add(shape, name=name, color=cq.Color(0.2, 0.2, 0.25))
     asm.export(str(out / "enclosure_assembly.step"))
-    print(f"OK enclosure -> {out} (base, deck, post x{POST_COUNT}, fit_test, assembly)")
+    print(f"OK enclosure -> {out} (base, deck, post x{POST_COUNT}, fit_test, oled_test, assembly)")
 
 
 if __name__ == "__main__":

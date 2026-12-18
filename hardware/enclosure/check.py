@@ -8,7 +8,7 @@ import sys
 import enclosure as e
 
 # Overlaps that are the press fit itself: (hardware, part) -> maximum mm3
-PRESS_FIT = {("speaker", "deck"): 8.0, ("oled_pcb", "deck"): 2.0, ("oled_glass", "deck"): 2.0}
+PRESS_FIT = {("speaker", "deck"): 8.0, ("oled_pcb", "deck"): 2.0}
 BED = (220.0, 220.0, 240.0)    # Ender 3 V3 build volume
 
 
@@ -22,14 +22,16 @@ def main() -> int:
     errors = []
     parts, hardware = e.make_parts(), e.make_hardware()
 
-    for name, part in {**parts, "fit_test": e.make_fit_test()}.items():
+    coupons = {"fit_test": e.make_fit_test(), "oled_test": e.make_oled_test(parts["deck"])}
+    for name, part in {**parts, **coupons}.items():
         n, bb = part.solids().size(), part.val().BoundingBox()
         if n != (2 if name == "fit_test" else 1) or not part.val().isValid():
             errors.append(f"{name}: {n} solids, valid={part.val().isValid()}")
         if bb.xlen > BED[0] or bb.ylen > BED[1] or bb.zlen > BED[2]:
             errors.append(f"{name}: does not fit the bed")
 
-    for hn, hw in hardware.items():
+    flipped = e.make_oled(flipped=True).items()
+    for hn, hw in [*hardware.items(), *flipped]:
         for pn, part in parts.items():
             v = volume(hw, part)
             if v > PRESS_FIT.get((hn, pn), 0.01):

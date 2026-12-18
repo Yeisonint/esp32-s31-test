@@ -29,7 +29,7 @@ The whole model is Python code. There is no GUI step and no binary CAD source fi
 | `preview.py` | PNG renders without a display or GUI |
 | `measure.py` | Reads vendor DXF/STEP files to get real dimensions |
 | `requirements.txt` | Pinned Python packages |
-| `out/` | Generated STL/STEP/PNG files (git-ignored) |
+| `out/` | Generated STL/STEP/PNG files, committed and ready to print; regenerate them after any model change |
 | `images/` | Copies of the previews for this page |
 
 ## Install
@@ -53,7 +53,7 @@ Run from the repository root:
 
 ```bash
 PY=~/.venvs/cad/bin/python
-$PY hardware/enclosure/enclosure.py    # OK enclosure -> .../out (base, deck, post x6, fit_test, assembly)
+$PY hardware/enclosure/enclosure.py    # OK enclosure -> .../out (base, deck, post x6, fit_test, oled_test, assembly)
 $PY hardware/enclosure/check.py        # OK check: ... outline 138.5 x 90.2 mm
 $PY hardware/enclosure/preview.py      # OK preview -> .../out (top, iso, base, deck_under)
 ```
@@ -68,10 +68,16 @@ $PY hardware/enclosure/preview.py      # OK preview -> .../out (top, iso, base, 
 
 ## Print (PLA, Ender 3 V3)
 
-1. Print `fit_test.stl` first (a few grams). Try the post stub in the four sockets and the board
-   on the small pin. Sockets with 1, 2, 3 and 4 notches are 3.9, 4.0, 4.1 and 4.2 mm.
-2. Set `POST_SOCKET_D` to the socket that holds firmly by hand, without sanding. Regenerate.
-3. Print `base.stl` (flat), `deck.stl` (already face down) and six `post.stl` (standing up).
+1. Print `fit_test.stl` first (a few grams). It has two independent tests:
+   - Posts: push the loose stub into the four sockets. 1, 2, 3 and 4 notches are 3.9, 4.0, 4.1
+     and 4.2 mm.
+   - Board: push a CoreBoard mounting hole onto the three small pins of the plate. 1, 2 and 3
+     notches are 3.0, 3.1 and 3.2 mm. The loose stub is not meant for the board.
+2. Set `POST_SOCKET_D` and `BOARD_PIN_D` to the sizes that hold by hand. Regenerate.
+3. Print `oled_test.stl`, the OLED holder alone. The module goes in from the back, glass first,
+   with the dupont plugs fitted. It fits with the header on either side: use the side that shows
+   the text upright.
+4. Print `base.stl` (flat), `deck.stl` (already face down) and six `post.stl` (standing up).
 
 Settings: 0.2 mm layers, 3 walls, 20 % infill, no supports. If the first layer flares out, set
 the elephant-foot compensation of the slicer to about 0.15 mm.
@@ -86,22 +92,32 @@ then the deck on the posts.
 | `BOARD_W/H`, `BOARD_HOLES` | 65 x 55 mm, holes 3.5 mm from the edges | Espressif DXF |
 | `BOARD_PARTS`, `TOP_ACCESS` (X/Y) | component outlines | Espressif DXF; connector overhang from the board photo |
 | `BOARD_PARTS` (heights), `PLUGS` | typical connector and plug sizes | estimate |
-| `BOARD_PIN_D` | 2.8 mm for the M3 board holes | user: M3. The DXF draws 2.55 mm circles, the photo shows about 3.0 mm |
-| `POST_SOCKET_D`, `POST_PIN_D`, `POST_PIN_TIP_D` | 4.0 mm (M4) socket, pin 3.7 to 3.4 mm | user: M4, looser than the first print (4.0 mm pin in a 3.7 mm socket needed sanding) |
+| `BOARD_PIN_D`, `BOARD_PIN_TIP_D` | pin 3.2 to 2.8 mm for the M3 board holes | print tests: 2.8 to 2.6 mm was loose; 3.0 to 3.2 mm pins all enter by hand (accepted). Glue if needed |
+| `POST_SOCKET_D`, `POST_PIN_D`, `POST_PIN_TIP_D` | 4.0 mm (M4) socket, pin 3.9 to 3.6 mm | print tests: 4.0 mm pin in a 3.7 mm socket needed sanding; 3.7 to 3.4 mm pin was loose; the current size goes in by hand without sanding (accepted) |
 | `TFT_*` | PCB 51 x 83.2 x 1.69, glass 50 x 69.2 x 3.8, holes 3.2 mm | WeAct STEP; fit confirmed by the first print |
-| `OLED_W/H`, `OLED_WIN` | PCB 38 x 12, display 32 x 12 mm | user. The window is 10.6 mm high so its edges hold the glass |
-| `OLED_T`, `OLED_WIN_OFF` | 2.8 mm thick, display 2 mm off centre | estimate from the module photo, check before printing |
+| `OLED_W/H/PCB_T`, `OLED_FACE_T` | PCB 38 x 12 x 1.2 mm, glass face 1.4 mm above the PCB | user (38 x 12); same in the Tribble42 STEP model |
+| `OLED_T` | 4 mm from the glass face to the parts behind the PCB | user; 3.6 mm in the STEP model; holder fit confirmed with `oled_test.stl` |
+| `OLED_WIN` | 27 x 10 mm, centred | glass 30 x 11.5 mm, 1 mm off centre, lit area 22.4 x 5.6 mm (STEP model) |
 | `SPK_D`, `SPK_RING_H` | 40 mm, 7 mm | user; fit confirmed by the first print |
 
 The TFT pins stay at 2.9 mm because the holes of that module are 3.2 mm; an M4 pin does not fit.
 
-Vendor files (not stored here):
+OLED references: the [Tribble42/OLED_0.91inch_I2C](https://github.com/Tribble42/OLED_0.91inch_I2C)
+STEP model (38 x 12 mm, 4-pin header) and the drawing in
+[gorbachev/KiCad-SSD1306-0.91-OLED-4pin-128x32.pretty](https://github.com/gorbachev/KiCad-SSD1306-0.91-OLED-4pin-128x32.pretty)
+(pins 1.5 mm from the edge) agree. Other 0.91" modules have a different PCB: Waveshare 36 x 12.5 mm,
+DFRobot DFR0647 41 x 12 mm. With straight dupont plugs the module is about 20 mm deep; about 28 mm
+stay free below them for the wires.
+
+Vendor and reference files (not stored here):
 
 ```bash
 curl -LO https://dl.espressif.com/schematics/esp32-s31-function-coreboard-1-dimensions.dxf
 curl -Lo tft.step "https://raw.githubusercontent.com/WeActStudio/WeActStudio.TFT-LCD-Module/master/Hardware/WeAct-2.8InchLCDModule_V10%203D.step"
 ~/.venvs/cad/bin/python hardware/enclosure/measure.py esp32-s31-function-coreboard-1-dimensions.dxf board.png
 ~/.venvs/cad/bin/python hardware/enclosure/measure.py tft.step
+curl -Lo oled.step "https://raw.githubusercontent.com/Tribble42/OLED_0.91inch_I2C/HEAD/OLED%20Display003.step"
+~/.venvs/cad/bin/python hardware/enclosure/measure.py oled.step
 ```
 
 ## How to change the model (people and AI agents)
