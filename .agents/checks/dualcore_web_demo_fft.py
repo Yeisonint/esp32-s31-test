@@ -41,7 +41,9 @@ def main():
     ip = sys.argv[1]
     conn = http.client.HTTPSConnection(ip, context=TLS, timeout=15)
     before = json.loads(request(conn, "/api/status"))
-    request(conn, "/api/audio/control?mute=0&vol=60&out=0", b"")
+    # At vol=60 the weakest tones (250, 6000, 10000 Hz) reach the mic at about -46 dBFS, next to
+    # the -49 dBFS room noise at 110-230 Hz: any louder room sound wins a reading. 85 adds 12 dB.
+    request(conn, "/api/audio/control?mute=0&vol=85&out=0", b"")
     worst = 0.0
     try:
         for freq in TONES_HZ:

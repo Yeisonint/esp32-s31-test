@@ -1,0 +1,30 @@
+i2c: esp32: ignore interrupts of another device on a shared line
+
+When two controllers share one CPU interrupt line, the dispatcher calls
+every handler on it. i2c_esp32_isr() then finds no event of its own,
+the HAL leaves the event at I2C_INTR_EVENT_ERR, and the handler still
+gives cmd_sem. A transfer in progress on this controller wakes up
+early, reads a stale status and the next transfer starts while the bus
+is busy, so writes fail.
+
+Return without waking the waiter when the controller has no event. The
+enabled TX interrupts all map to a known event, so a real one is never
+dropped.
+
+--- a/drivers/i2c/i2c_esp32.c	2026-12-20 16:20:06.937536009 -0500
++++ b/drivers/i2c/i2c_esp32.c	2026-12-20 16:20:10.897710248 -0500
+@@ -1090,6 +1090,14 @@
+ 	/* Only the TX interrupts are ever enabled, and status may be stale here */
+ 	i2c_hal_master_handle_tx_event(&data->hal, &evt_type);
+ 
++	/*
++	 * No event of this controller: the interrupt line is shared and another
++	 * device raised it. Waking the waiter now would end its transfer early.
++	 */
++	if (evt_type == I2C_INTR_EVENT_ERR) {
++		return;
++	}
++
+ 	if (evt_type == I2C_INTR_EVENT_NACK) {
+ 		data->status = I2C_STATUS_ACK_ERROR;
+ 	} else if (evt_type == I2C_INTR_EVENT_TOUT) {

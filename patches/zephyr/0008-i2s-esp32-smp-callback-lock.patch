@@ -1,0 +1,105 @@
+i2s: esp32: lock the DMA and timer callbacks under SMP
+
+The thread paths (i2s_write, trigger, TX start) keep the GDMA and timer
+callbacks out with irq_lock(). Under SMP that masks interrupts only on
+the calling CPU, so a callback on the other CPU can free or relink the
+TX block while i2s_write links a new one, or rearm RX during a trigger.
+The output then repeats or drops blocks.
+
+Wrap the callbacks in irq_lock(), which under SMP is a global lock, so
+they exclude the thread paths as on a single core. Single-core builds
+are unchanged.
+
+Applies after 0005.
+
+--- a/drivers/i2s/i2s_esp32.c	2026-12-20 16:09:34.374810507 -0500
++++ b/drivers/i2s/i2s_esp32.c	2026-12-20 16:10:12.697446980 -0500
+@@ -1326,6 +1326,60 @@
+ 	return at_least_one_dir_with_pending_transfer;
+ }
+ 
++#if defined(CONFIG_SMP) && SOC_GDMA_SUPPORTED
++/*
++ * Thread paths keep the DMA and timer callbacks out with irq_lock(). Under SMP
++ * that masks only the local CPU, and the callbacks run on another one: take the
++ * same global lock around them so they never interleave with a thread path.
++ */
++#if I2S_ESP32_IS_DIR_EN(rx)
++static void IRAM_ATTR i2s_esp32_rx_callback_smp(const struct device *dma_dev, void *arg,
++						uint32_t channel, int status)
++{
++	unsigned int key = irq_lock();
++
++	i2s_esp32_rx_callback(dma_dev, arg, channel, status);
++	irq_unlock(key);
++}
++#define I2S_ESP32_RX_DMA_CALLBACK i2s_esp32_rx_callback_smp
++#endif /* I2S_ESP32_IS_DIR_EN(rx) */
++
++#if I2S_ESP32_IS_DIR_EN(tx)
++static void IRAM_ATTR i2s_esp32_tx_callback_smp(const struct device *dma_dev, void *arg,
++						uint32_t channel, int status)
++{
++	unsigned int key = irq_lock();
++
++	i2s_esp32_tx_callback(dma_dev, arg, channel, status);
++	irq_unlock(key);
++}
++
++static void IRAM_ATTR i2s_esp32_tx_compl_transfer_smp(struct k_timer *timer)
++{
++	unsigned int key = irq_lock();
++
++	i2s_esp32_tx_compl_transfer(timer);
++	irq_unlock(key);
++}
++
++static void IRAM_ATTR i2s_esp32_tx_fifo_drain_timeout_smp(struct k_timer *timer)
++{
++	unsigned int key = irq_lock();
++
++	i2s_esp32_tx_fifo_drain_timeout(timer);
++	irq_unlock(key);
++}
++#define I2S_ESP32_TX_DMA_CALLBACK        i2s_esp32_tx_callback_smp
++#define I2S_ESP32_TX_COMPL_TIMER_HANDLER i2s_esp32_tx_compl_transfer_smp
++#define I2S_ESP32_TX_DRAIN_TIMER_HANDLER i2s_esp32_tx_fifo_drain_timeout_smp
++#endif /* I2S_ESP32_IS_DIR_EN(tx) */
++#else
++#define I2S_ESP32_RX_DMA_CALLBACK        i2s_esp32_rx_callback
++#define I2S_ESP32_TX_DMA_CALLBACK        i2s_esp32_tx_callback
++#define I2S_ESP32_TX_COMPL_TIMER_HANDLER i2s_esp32_tx_compl_transfer
++#define I2S_ESP32_TX_DRAIN_TIMER_HANDLER i2s_esp32_tx_fifo_drain_timeout
++#endif /* CONFIG_SMP && SOC_GDMA_SUPPORTED */
++
+ int IRAM_ATTR i2s_esp32_config_dma(const struct device *dev, enum i2s_dir dir,
+ 				   const struct i2s_esp32_stream *stream)
+ {
+@@ -1343,13 +1397,13 @@
+ #if I2S_ESP32_IS_DIR_EN(rx)
+ 		dma_blk.dest_address = mem_block;
+ 		dma_cfg.channel_direction = PERIPHERAL_TO_MEMORY;
+-		dma_cfg.dma_callback = i2s_esp32_rx_callback;
++		dma_cfg.dma_callback = I2S_ESP32_RX_DMA_CALLBACK;
+ #endif /* I2S_ESP32_IS_DIR_EN(rx) */
+ 	} else {
+ #if I2S_ESP32_IS_DIR_EN(tx)
+ 		dma_blk.source_address = mem_block;
+ 		dma_cfg.channel_direction = MEMORY_TO_PERIPHERAL;
+-		dma_cfg.dma_callback = i2s_esp32_tx_callback;
++		dma_cfg.dma_callback = I2S_ESP32_TX_DMA_CALLBACK;
+ #endif /* I2S_ESP32_IS_DIR_EN(tx) */
+ 	}
+ 	dma_cfg.user_data = (void *)dev;
+@@ -1730,8 +1784,9 @@
+ 
+ #if I2S_ESP32_IS_DIR_EN(tx)
+ 	dev_data->dev = dev;
+-	k_timer_init(&dev_data->tx_deferred_transfer_timer, i2s_esp32_tx_compl_transfer, NULL);
+-	k_timer_init(&dev_data->tx_fifo_drain_timer, i2s_esp32_tx_fifo_drain_timeout, NULL);
++	k_timer_init(&dev_data->tx_deferred_transfer_timer, I2S_ESP32_TX_COMPL_TIMER_HANDLER,
++		     NULL);
++	k_timer_init(&dev_data->tx_fifo_drain_timer, I2S_ESP32_TX_DRAIN_TIMER_HANDLER, NULL);
+ 
+ 	if (dev_cfg->tx.data && dev_cfg->tx.conf) {
+ 		stream = &dev_cfg->tx;
