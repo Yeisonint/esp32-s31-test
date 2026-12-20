@@ -5,12 +5,9 @@
   },
   "permissions": {
     "deny": [
-      "Read(./build/**)",
       "Read(./.venv/**)",
       "Read(./modules/**)",
       "Read(./bootloader/**)",
-      "Read(**/*.map)",
-      "Read(**/*.elf)",
       "Read(./apps/**/generated/**)",
       "Read(**/*.bin)"
     ]

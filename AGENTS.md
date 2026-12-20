@@ -12,8 +12,10 @@ ESP32-S31 Zephyr RTOS workspace for the `esp32s31_function_coreboard` (HP core `
 ## Always
 - **Language**: everything stored in the repository is in English; chat replies in the user's language, concise, result first.
 - **Vendored trees**: never edit them; use overlays, `prj.conf` and `patches/`. Read `zephyr/` only with targeted searches.
-- **Never read**: `build/`, `.venv/`, `graphify-out/`, `apps/**/generated/`, `*.map`, `*.elf`, `*.bin`. The list is repeated in `.aiexclude`,
-  `.geminiignore`, `.graphifyignore` and `.claude/settings.json`; keep them in sync. Generated output never goes in `src/`.
+- **Never read**: `.venv/`, `graphify-out/`, `apps/**/generated/`, `*.bin`. The list is repeated in `.aiexclude`, `.geminiignore`,
+  `.graphifyignore` and `.claude/settings.json`; keep them in sync. Generated output never goes in `src/`.
+- **Build output** (`build/`, `*.map`, `*.elf`): may be analyzed, but never dumped raw. Use `.agents/checks/build_report.sh <app>`
+  (memory, largest symbols and libraries); extend that script if something is missing. The indexer ignore files still exclude it.
 - **Edits**: search first, read only the needed ranges, smallest change that meets the request, targeted replacements.
 - **Hardware writes** (flash, reset, serial or SSH writes to peripherals) only when the user explicitly asks.
 - **Git**: never commit, push, tag or amend without an explicit request. Conventional Commits, scope = app or area, e.g.
