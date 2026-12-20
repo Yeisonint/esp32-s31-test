@@ -82,17 +82,22 @@ input[type=range]{flex:1;accent-color:var(--acc)}
 <input id="vs" type="range" min="0" max="100" onchange="aud('vol='+this.value)"></div>
 <div class="r"><button onclick="vl('mic',st.audio_mic_gain,-10)">G-</button><button class="pri" onclick="vl('mic',st.audio_mic_gain,10)">G+</button><span id="mi">Mic: 60%</span>
 <input id="ms" type="range" min="0" max="100" onchange="aud('mic='+this.value)"></div>
-<div class="r"><input id="sf" type="file" accept="audio/*" style="max-width:190px">
+<div class="r"><input id="sf" type="file" accept="audio/*" style="max-width:190px" onchange="pick()">
 <button class="pri" onclick="song(0)">Upload</button><button onclick="song(1)">Stream</button></div>
-<div class="r"><button id="pm" onclick="mic()">PC mic: OFF</button></div>
+<div id="tr" hidden><canvas id="wv" width="320" height="50" style="display:block;width:100%;touch-action:none;cursor:ew-resize"></canvas>
+<input id="ss" type="range" min="0" step="0.1" value="0" oninput="wave()"><div id="sl" class="m"></div></div>
+<div class="r"><button id="pm" onclick="mic()">PC mic: record</button></div>
+<div class="m">Records up to 10 s on this PC, then plays it on the board.</div>
 <div class="pg"><div id="sp"></div></div>
 <div id="sm" class="m" style="margin-top:4px">No song loaded</div>
 </div>
 
 <div id="c2" class="card"><h2>FFT</h2>
 <div id="pt">-- Hz</div>
-<canvas id="fc" width="320" height="100"></canvas>
-<div class="k"><span>Peak</span><span id="pk"></span></div>
+<div id="vd" class="m">No voice detected</div>
+<canvas id="fc" width="320" height="150"></canvas>
+<div class="k"><span>Input</span><span id="fi">Microphone</span></div>
+<div class="k"><span>Strongest component</span><span id="pk"></span></div>
 <div class="k"><span>Level</span><span id="lv"></span></div>
 <div class="k"><span>Rec</span><span id="rl"></span></div>
 <div class="k"><span>FFT / pitch</span><span id="us"></span></div>
@@ -164,9 +169,18 @@ $('wip').textContent=s.wifi_ip||'-';const j=JSON.stringify(s.wifi_aps);if(j==wap
 s.wifi_aps.forEach(a=>{const b=document.createElement('button');b.textContent=a.ssid+' ('+a.rssi+' dBm) '+(a.sec?'secured':'open');
 b.onclick=()=>{wsel=a.ssid;wsec=a.sec;$('wn').value=a.ssid;$('wp').value='';$('wp').focus()};l.appendChild(b)})}
 function fast(){const s=st,f=(a,b)=>$(a).textContent=b,c=$('fc').getContext('2d');
-f('pt',s.pitch_hz?s.pitch_hz+' Hz':'-- Hz');f('pk',s.fft_peak_hz+' Hz');f('lv',(s.fft_db/10).toFixed(1)+' dBFS');
-c.fillStyle='#070E1A';c.fillRect(0,0,320,100);
-(s.fft_bins||[]).forEach((v,i)=>{c.fillStyle=v>75?'#F87171':v>45?'#FFD166':'#00E5FF';c.fillRect(i*10,100-Math.max(2,v),8,Math.max(2,v))})}
+const v=s.pitch_hz;f('pt',(v||s.fft_peak_hz||'--')+' Hz');$('pt').style.color=v?'#4ADE80':'';
+f('vd',v?'\u25CF VOICE DETECTED - fundamental':'No voice detected - strongest component');$('vd').style.color=v?'#4ADE80':'';f('pk',s.fft_peak_hz?s.fft_peak_hz+' Hz':'-- Hz');f('lv',(s.fft_db/10).toFixed(1)+' dBFS');
+plot(c,s);
+f('fi',s.audio_playing&&!s.audio_paused&&!s.audio_recording&&s.audio_src?'Playback signal':'Microphone')}
+function plot(c,s){const L=28,H=136,W=320-L,x=h=>L+W*Math.log(h/80)/Math.log(200),y=d=>4-d*(H-4)/72;
+c.fillStyle='#070E1A';c.fillRect(0,0,320,150);c.font='9px system-ui';c.lineWidth=1;
+(s.fft_bins||[]).forEach((v,i)=>{const h=Math.max(1,v*(H-4)/100);c.fillStyle=v>75?'#F87171':v>45?'#FFD166':'#00E5FF';c.fillRect(L+i*W/32,H-h,W/32-1,h)});
+c.strokeStyle='rgba(120,160,210,.3)';c.fillStyle='#8FA6C4';c.beginPath();
+c.textAlign='right';for(const d of[0,-24,-48,-72]){c.moveTo(L,y(d)+.5);c.lineTo(320,y(d)+.5);c.fillText(d,L-3,y(d)+3)}
+c.textAlign='center';for(const h of[100,200,500,1000,2000,5000,10000]){const p=x(h);c.moveTo(p+.5,4);c.lineTo(p+.5,H+3);c.fillText(h<1000?h:h/1000+'k',cl(p,L+8,312),148)}
+c.stroke();const p=s.fft_peak_hz;if(p>=80&&p<=16000){const q=x(p);c.strokeStyle='#fff';c.beginPath();c.moveTo(q,4);c.lineTo(q,H);c.stroke();
+c.fillStyle='#fff';c.fillText(p+' Hz',cl(q,L+22,296),12)}const z=s.pitch_hz;if(z>=80){const q=x(z);c.strokeStyle=c.fillStyle='#34D399';c.beginPath();c.moveTo(q,14);c.lineTo(q,H);c.stroke();c.fillText('F0 '+z,cl(q,L+18,300),24)}c.textAlign='left'}
 function badge(on){$('bd').className=on?'bd':'bd off';$('bd').textContent=on?'ONLINE':'OFFLINE'}
 function apply(m){if(m.pong)return;Object.assign(st,m);t0=performance.now();
 if(m.touch_ev)st.touch_history=(st.touch_history||[]).concat(m.touch_ev).slice(-32);
@@ -190,31 +204,50 @@ if(s.touch_pressed){c.fillStyle='#00E5FF';c.beginPath();c.arc(s.touch_x,s.touch_
 c.strokeStyle='#00E5FF';c.beginPath();c.arc(s.touch_x,s.touch_y,12,0,7);c.stroke();
 c.font='12px system-ui';c.fillText(s.touch_x+','+s.touch_y,cl(s.touch_x+14,0,190),cl(s.touch_y-14,12,316))}
 $('tf').textContent='Touch #'+s.touch_count+' ('+s.touch_x+','+s.touch_y+') '+(s.touch_pressed?'DOWN':'UP')}
-async function dec(f){const ab=await(()=>{const x=new AudioContext();return f.arrayBuffer().then(b=>x.decodeAudioData(b)).finally(()=>x.close())})();
-const d=Math.min(ab.duration,42),n=Math.floor(d*48000),o=new OfflineAudioContext(1,n,48000),u=o.createBufferSource();
-u.buffer=ab;u.connect(o.destination);u.start(0,0,d);const r=(await o.startRendering()).getChannelData(0),q=new Int16Array(n);
+const CLIP=10;let au=null,pks=[],picking=null;
+async function load(f){const x=new AudioContext();try{return await x.decodeAudioData(await f.arrayBuffer())}finally{x.close()}}
+function pick(){const f=$('sf').files[0];au=null;$('tr').hidden=true;if(!f)return;$('sm').textContent='Decoding '+f.name+'...';
+picking=load(f).then(b=>{if(f!==$('sf').files[0])return;au=b;const d=b.getChannelData(0),n=Math.floor(d.length/320);
+pks=Array.from({length:320},(_,i)=>{let m=0;for(let k=i*n;k<(i+1)*n;k+=8)m=Math.max(m,Math.abs(d[k]));return m});
+$('ss').max=Math.max(0,b.duration-CLIP);$('ss').value=0;$('tr').hidden=false;wave();$('sm').textContent=f.name+' ready'})
+.catch(e=>{$('sm').textContent='Error: '+e.message})}
+function wave(){if(!au)return;const c=$('wv').getContext('2d'),d=au.duration,a=+$('ss').value,b=Math.min(d,a+CLIP);
+c.fillStyle='#070E1A';c.fillRect(0,0,320,50);c.fillStyle='rgba(0,229,255,.18)';c.fillRect(a/d*320,0,(b-a)/d*320,50);
+pks.forEach((v,i)=>{const t=i/320*d;c.fillStyle=t>=a&&t<b?'#00E5FF':'#3A516F';const h=Math.max(1,v*48);c.fillRect(i,25-h/2,1,h)});
+$('sl').textContent='Selection '+a.toFixed(1)+' - '+b.toFixed(1)+' s of '+d.toFixed(1)+' s'}
+function seek(e){if(!au||!e.buttons)return;const r=$('wv').getBoundingClientRect();
+$('ss').value=cl((e.clientX-r.left)/r.width*au.duration-CLIP/2,0,+$('ss').max);wave()}
+$('wv').onpointerdown=e=>{$('wv').setPointerCapture(e.pointerId);seek(e)};$('wv').onpointermove=seek;
+async function clip(){const a=+$('ss').value,d=Math.min(au.duration-a,CLIP),n=Math.floor(d*48000),o=new OfflineAudioContext(1,n,48000),u=o.createBufferSource();
+u.buffer=au;u.connect(o.destination);u.start(0,a,d);const r=(await o.startRendering()).getChannelData(0),q=new Int16Array(n);
 for(let i=0;i<n;i++){const v=cl(r[i],-1,1);q[i]=v<0?v*32768:v*32767}return q}
-async function song(live){const f=$('sf').files[0];if(!f){alert('Select an audio file first');return}
-const m=$('sm'),g=$('sp');m.textContent='Decoding '+f.name+'...';g.style.width='0';
-try{const q=await dec(f),y=new Uint8Array(q.buffer),C=16384;tx=true;
-if(!live)await fetch('/api/audio/song?mode=begin&name='+encodeURIComponent(f.name),{method:'POST'});
-else m.textContent='Streaming '+f.name+'...';
+async function send(q,live,name){const m=$('sm'),g=$('sp'),y=new Uint8Array(q.buffer),C=16384;g.style.width='0';tx=true;
+try{if(!live)await fetch('/api/audio/song?mode=begin&name='+encodeURIComponent(name),{method:'POST'});
+else m.textContent='Playing '+name+'...';const t=performance.now();
 for(let o=0;o<y.length;o+=C){const e=Math.min(y.length,o+C),b=y.slice(o,e);
-if(live){await fetch('/api/audio/stream?autoplay='+(o?0:1),{method:'POST',body:b});await new Promise(r=>setTimeout(r,150))}
+if(live){await fetch('/api/audio/stream?autoplay='+(o?0:1),{method:'POST',body:b});
+const ahead=e/96000-(performance.now()-t)/1000;if(ahead>1.5)await new Promise(r=>setTimeout(r,(ahead-1.5)*1000))}
 else await fetch('/api/audio/song?mode='+(e==y.length?'end':'append'),{method:'POST',body:b});
 g.style.width=Math.round(e*100/y.length)+'%'}
-m.textContent=live?'Stream finished':'Playing '+f.name+' ('+(q.length/48000).toFixed(1)+' s)'}
-catch(e){m.textContent='Error: '+e.message}finally{tx=false}}
+m.textContent=(live?'Sent ':'Playing ')+name+' ('+(q.length/48000).toFixed(1)+' s)'}
+finally{tx=false}}
+async function song(live){const f=$('sf').files[0];if(!f){alert('Select an audio file first');return}
+try{await picking;if(!au)return;await send(await clip(),live,f.name)}catch(e){$('sm').textContent='Error: '+e.message}}
 const WL=`registerProcessor('pcm',class extends AudioWorkletProcessor{constructor(){super();this.q=new Int16Array(960);this.n=0}
 process(i){const c=i[0][0];if(c)for(const v of c){this.q[this.n++]=Math.max(-1,Math.min(1,v))*32767;if(this.n==960){this.port.postMessage(this.q.slice());this.n=0}}return true}})`;
 let mc=null,mb=false;
-async function mic(){if(mc){mc();return}if(mb)return;mb=true;let s,x;
+// Record first, play afterwards: the PC mic is closed while the board speaker sounds, so it cannot feed back.
+async function mic(){if(mc){mc();return}if(mb)return;mb=true;let s,x;const btn=$('pm');
 try{s=await navigator.mediaDevices.getUserMedia({audio:{channelCount:1,echoCancellation:true,noiseSuppression:true}});
 x=new AudioContext({sampleRate:48000});await x.audioWorklet.addModule(URL.createObjectURL(new Blob([WL],{type:'text/javascript'})));
-const n=new AudioWorkletNode(x,'pcm');n.port.onmessage=e=>{if(ws&&ws.readyState==1&&ws.bufferedAmount<32768)ws.send(e.data)};
-x.createMediaStreamSource(s).connect(n);n.connect(x.destination);aud('src=3&cmd=play');$('pm').textContent='PC mic: ON';tg($('pm'),true);
-mc=()=>{mc=null;s.getTracks().forEach(t=>t.stop());x.close();aud('cmd=stop');$('pm').textContent='PC mic: OFF';tg($('pm'),false)}}
-catch(e){if(s)s.getTracks().forEach(t=>t.stop());if(x)x.close();$('sm').textContent='Mic error: '+e.message}finally{mb=false}}
+const n=new AudioWorkletNode(x,'pcm'),parts=[];
+mc=async()=>{mc=null;n.port.onmessage=null;s.getTracks().forEach(t=>t.stop());x.close();tg(btn,false);btn.textContent='PC mic: playing';
+const q=new Int16Array(parts.length*960);parts.forEach((p,i)=>q.set(p,i*960));
+try{if(q.length){await send(q,1,'PC mic')}}catch(e){$('sm').textContent='Error: '+e.message}
+btn.textContent='PC mic: record';mb=false};
+n.port.onmessage=e=>{parts.push(e.data);if(parts.length>=CLIP*50&&mc)mc()};
+x.createMediaStreamSource(s).connect(n);n.connect(x.destination);btn.textContent='PC mic: stop and play';tg(btn,true)}
+catch(e){if(s)s.getTracks().forEach(t=>t.stop());if(x)x.close();mb=false;$('sm').textContent='Mic error: '+e.message}}
 connect();
 setInterval(draw,100);
 </script></body></html>

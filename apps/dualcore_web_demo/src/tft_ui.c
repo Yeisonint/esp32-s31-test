@@ -437,9 +437,9 @@ static void make_axis_line(lv_obj_t *parent, int32_t x, int32_t y, int32_t w, in
 static void build_fft_axes(lv_obj_t *box)
 {
 	static const char *const y_lbl[4] = { "0dB", "-24", "-48", "-72" };
-	/* x = X0 + pitch * (f - 94) / 375 for f = 0, 3, 6, 9, 12 kHz */
-	static const int32_t x_tick[5] = { 26, 65, 105, 145, 185 };
-	static const char *const x_lbl[5] = { "0", "3k", "6k", "9k", "12k" };
+	/* Log axis: x = X0 + 160 * ln(f / 80) / ln(200) for f = 100, 500, 2k, 8k Hz */
+	static const int32_t x_tick[4] = { 33, 81, 123, 165 };
+	static const char *const x_lbl[4] = { "100", "500", "2k", "8k" };
 	size_t i;
 
 	for (i = 0U; i < 4U; i++) {
@@ -449,7 +449,7 @@ static void build_fft_axes(lv_obj_t *box)
 		make_axis_label(box, 1, y - 6, FFT_PLOT_X0 - 4, LV_TEXT_ALIGN_RIGHT, y_lbl[i]);
 	}
 
-	for (i = 0U; i < 5U; i++) {
+	for (i = 0U; i < 4U; i++) {
 		int32_t x = x_tick[i];
 		int32_t lx = CLAMP(x - FFT_XLBL_W / 2, 0, FFT_BOX_W - FFT_XLBL_W);
 
@@ -870,11 +870,15 @@ static void refresh_tft(const struct app_status_snapshot *s)
 		int16_t abs_db = (s->fft_db < 0) ? -s->fft_db : s->fft_db;
 
 		if (s->pitch_hz != 0U) {
-			snprintf(buf, sizeof(buf), "Pitch:%uHz Peak:%uHz",
+			snprintf(buf, sizeof(buf), "VOICE %uHz  (max %uHz)",
 				 (unsigned int)s->pitch_hz, s->fft_peak_hz);
 		} else {
-			snprintf(buf, sizeof(buf), "Pitch:-- Peak:%uHz", s->fft_peak_hz);
+			snprintf(buf, sizeof(buf), "No voice  Peak %uHz", s->fft_peak_hz);
 		}
+		lv_obj_set_style_text_color(fft_peak_lbl,
+					    lv_color_hex(s->pitch_hz != 0U ? UI_COL_OK :
+									      UI_COL_ACCENT),
+					    0);
 		label_set_if_changed(fft_peak_lbl, buf);
 
 		snprintf(buf, sizeof(buf), "%s%d.%ddB R:%u.%us F:%uus",
@@ -983,10 +987,9 @@ static void refresh_oled(const struct app_status_snapshot *s)
 			snprintf(line, sizeof(line), "REC F0: --");
 		}
 	} else if (s->pitch_hz != 0U) {
-		snprintf(line, sizeof(line), "F0:%3u PK:%5u",
-			 (unsigned int)s->pitch_hz, s->fft_peak_hz);
+		snprintf(line, sizeof(line), "VOICE %3u Hz", (unsigned int)s->pitch_hz);
 	} else {
-		snprintf(line, sizeof(line), "F0: -- PK:%5u", s->fft_peak_hz);
+		snprintf(line, sizeof(line), "PEAK %5u Hz", s->fft_peak_hz);
 	}
 	label_set_if_changed(oled_line_lbls[1], line);
 

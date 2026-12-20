@@ -14,7 +14,9 @@
 
 #define AUDIO_SAMPLE_RATE_HZ   48000U
 #define AUDIO_BLOCK_FRAMES     512U
-#define AUDIO_FFT_SIZE         512U
+#define AUDIO_FFT_SIZE         4096U /* 11.7 Hz bins over an 85 ms window */
+#define AUDIO_FFT_BAR_MIN_HZ   80U  /* log-spaced spectrum bars */
+#define AUDIO_FFT_BAR_MAX_HZ   16000U
 #define AUDIO_REC_MAX_SAMPLES  1048576U /* 2 MB mono 16-bit (~21.8 s @ 48 kHz) */
 #define AUDIO_SONG_MAX_SAMPLES 2097152U /* 4 MB mono 16-bit (~43.6 s @ 48 kHz) */
 
@@ -42,7 +44,7 @@ struct audio_dsp_status {
 	uint32_t fft_peak_hz; /**< Dominant FFT frequency in Hz */
 	int16_t fft_db; /**< RMS audio level in tenths of dBFS */
 	uint32_t fft_us; /**< Last FFT computation time in microseconds */
-	uint16_t pitch_hz; /**< Estimated voice fundamental (YIN) in Hz, 0 when unvoiced */
+	uint16_t pitch_hz; /**< Voice fundamental (YIN) in Hz, 0 when no voice is detected */
 	uint32_t pitch_us; /**< Last pitch estimation time in microseconds */
 };
 

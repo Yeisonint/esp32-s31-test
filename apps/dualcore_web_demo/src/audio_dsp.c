@@ -21,7 +21,7 @@
 #define AUDIO_THREAD_STACK    4096
 #define AUDIO_THREAD_PRIO     3
 #define M_PI_F                3.14159265358979323846f
-#define AUDIO_MIC_HPF_HZ      200.0f
+#define AUDIO_MIC_HPF_HZ      80.0f /* keeps the fundamental of a male voice */
 
 /** Second-order IIR section (Direct Form II Transposed). */
 struct biquad {
@@ -91,6 +91,18 @@ static int16_t __attribute__((section(".ext_ram.bss"))) song_pcm_buf[AUDIO_SONG_
 static int16_t __attribute__((section(".ext_ram.bss"))) stream_ring[AUDIO_STREAM_RING_LEN];
 static float __attribute__((section(".ext_ram.bss"))) fft_win[AUDIO_FFT_SIZE];
 
+#define FFT_HOP_BLOCKS 4U /* new spectrum every 43 ms */
+#define FFT_AVG_ALPHA 0.25f /* power averaging, about 150 ms time constant */
+#define FFT_PEAK_PROMINENCE 30.0f /* peak power over the mean bin power */
+#define FFT_PEAK_MIN_AMPL 3e-4f /* -70 dBFS */
+
+#define VOICE_HARMONICS 30U /* reaches the high formants of closed vowels such as "i" */
+#define VOICE_MIN_HARMONICS 3U
+#define VOICE_HARMONIC_PROMINENCE 10.0f /* harmonic power over the valleys next to it */
+#define VOICE_HARMONIC_MIN_POW 1e-6f /* -60 dBFS */
+#define VOICE_SUBHARMONIC 0.02f /* power at f0 over 2 f0 below which f0 is an octave low */
+#define VOICE_HOLD_RUNS 12U /* pitch runs (about 0.5 s) a voice stays shown after it stops */
+
 #define PITCH_DECIM 4U
 #define PITCH_FS (AUDIO_SAMPLE_RATE_HZ / PITCH_DECIM)
 #define PITCH_MIN_HZ 60U
@@ -102,6 +114,8 @@ static float __attribute__((section(".ext_ram.bss"))) fft_win[AUDIO_FFT_SIZE];
 #define PITCH_RUN_BLOCKS 4U
 #define PITCH_THRESHOLD 0.15f
 #define PITCH_MIN_DBFS -50.0f
+#define PITCH_OCTAVE_MIN 0.03f
+#define PITCH_OCTAVE_RATIO 0.8f
 BUILD_ASSERT(PITCH_WIN + PITCH_TAU_MAX < PITCH_BUF_LEN, "YIN window exceeds pitch history");
 BUILD_ASSERT((PITCH_WIN % 4U) == 0U, "YIN inner loop is unrolled by 4");
 
@@ -115,6 +129,13 @@ static float __attribute__((section(".ext_ram.bss"))) fft_cos_tbl[AUDIO_FFT_SIZE
 static float __attribute__((section(".ext_ram.bss"))) fft_sin_tbl[AUDIO_FFT_SIZE / 2U];
 static float __attribute__((section(".ext_ram.bss"))) fft_re[AUDIO_FFT_SIZE];
 static float __attribute__((section(".ext_ram.bss"))) fft_im[AUDIO_FFT_SIZE];
+static float __attribute__((section(".ext_ram.bss"))) fft_pow[AUDIO_FFT_SIZE / 2U];
+static int16_t __attribute__((section(".ext_ram.bss"))) fft_hist[AUDIO_FFT_SIZE];
+/* First FFT bin of each spectrum bar, plus the end of the last one */
+static uint16_t fft_bar_bin[FFT_NUM_BINS + 1U];
+static uint32_t fft_blocks;
+static uint16_t voice_hz;
+static uint32_t voice_hold;
 static int16_t __attribute__((section(".ext_ram.bss"))) dsp_mono_rx[AUDIO_BLOCK_FRAMES];
 static int16_t __attribute__((section(".ext_ram.bss"))) dsp_mono_tx[AUDIO_BLOCK_FRAMES];
 
@@ -200,28 +221,30 @@ static void fft_init_tables(void)
 		fft_cos_tbl[i] = cosf(ang);
 		fft_sin_tbl[i] = sinf(ang);
 	}
+	for (uint32_t b = 0U; b <= FFT_NUM_BINS; b++) {
+		float hz = (float)AUDIO_FFT_BAR_MIN_HZ *
+			   powf((float)AUDIO_FFT_BAR_MAX_HZ / (float)AUDIO_FFT_BAR_MIN_HZ,
+				(float)b / (float)FFT_NUM_BINS);
+
+		fft_bar_bin[b] = (uint16_t)(hz * (float)AUDIO_FFT_SIZE /
+					    (float)AUDIO_SAMPLE_RATE_HZ + 0.5f);
+	}
 }
 
-static void compute_fft_and_level(const int16_t *mono)
+/**
+ * @brief Run the FFT of the sample history and publish the bars and the peak.
+ *
+ * The window spans several RX blocks: it needs a gapless capture, see
+ * CONFIG_I2S_ESP32_RX_RING_BLOCK_SIZE.
+ */
+static void compute_spectrum(void)
 {
 	uint32_t t0 = k_cycle_get_32();
-	double sum_sq = 0.0;
 
 	for (uint32_t i = 0U; i < AUDIO_FFT_SIZE; i++) {
-		float s = (float)mono[i] / 32768.0f;
-
-		sum_sq += (double)(s * s);
-		fft_re[i] = s * fft_win[i];
+		fft_re[i] = ((float)fft_hist[i] / 32768.0f) * fft_win[i];
 		fft_im[i] = 0.0f;
 	}
-
-	float rms = sqrtf((float)(sum_sq / (double)AUDIO_FFT_SIZE));
-	float dbfs = (rms > 1e-6f) ? (20.0f * log10f(rms)) : -90.0f;
-
-	if (dbfs < -90.0f) {
-		dbfs = -90.0f;
-	}
-	last_dbfs = dbfs;
 
 	/* Bit-reversal permutation */
 	uint32_t j = 0U;
@@ -270,51 +293,53 @@ static void compute_fft_and_level(const int16_t *mono)
 		}
 	}
 
-	/* Aggregate bins 1..128 (93.75 Hz .. 12 kHz) into 32 visual bars (4 bins/bar) */
-	uint8_t bins[FFT_NUM_BINS];
-	float peak_mag = 0.0f;
-	uint32_t peak_bin = 1U;
+	/* Hann coherent gain is 0.5: a full-scale sine reads N / 4 */
 	const float norm = (float)AUDIO_FFT_SIZE * 0.25f;
+	/* Skip the bins below the first bar (the mic is high-passed there) */
+	const uint32_t first = fft_bar_bin[0];
+	const uint32_t last = (AUDIO_FFT_SIZE / 2U) - 2U;
+	float sum = 0.0f;
+	float peak_pow = 0.0f;
+	uint32_t peak_bin = first;
 
-	for (uint32_t b = 0U; b < FFT_NUM_BINS; b++) {
-		float max_band = 0.0f;
+	for (uint32_t k = first - 1U; k <= last + 1U; k++) {
+		float p = (fft_re[k] * fft_re[k] + fft_im[k] * fft_im[k]) / (norm * norm);
 
-		for (uint32_t k = 0U; k < 4U; k++) {
-			uint32_t idx = 1U + (b * 4U) + k;
-			float mag = sqrtf(fft_re[idx] * fft_re[idx] + fft_im[idx] * fft_im[idx]);
-
-			if (mag > max_band) {
-				max_band = mag;
-			}
-			if (mag > peak_mag) {
-				peak_mag = mag;
-				peak_bin = idx;
-			}
+		fft_pow[k] += FFT_AVG_ALPHA * (p - fft_pow[k]);
+	}
+	for (uint32_t k = first; k <= last; k++) {
+		sum += fft_pow[k];
+		if (fft_pow[k] > peak_pow) {
+			peak_pow = fft_pow[k];
+			peak_bin = k;
 		}
-		float db = 20.0f * log10f((max_band / norm) + 1e-5f);
-		float pct = ((db + 72.0f) * 100.0f) / 72.0f;
-
-		if (pct < 0.0f) {
-			pct = 0.0f;
-		} else if (pct > 100.0f) {
-			pct = 100.0f;
-		}
-		bins[b] = (uint8_t)pct;
 	}
 
-	uint32_t dt_cyc = k_cycle_get_32() - t0;
-	uint32_t dt_us = (uint32_t)k_cyc_to_us_floor64(dt_cyc);
-	uint32_t peak_hz = 0U;
+	uint8_t bins[FFT_NUM_BINS];
 
-	if (peak_mag > 0.05f) {
-		/* Parabolic interpolation of the log magnitude around the peak bin */
-		uint32_t pb = CLAMP(peak_bin, 1U, (AUDIO_FFT_SIZE / 2U) - 1U);
-		float la = 20.0f * log10f(sqrtf(fft_re[pb - 1U] * fft_re[pb - 1U] +
-						fft_im[pb - 1U] * fft_im[pb - 1U]) + 1e-9f);
-		float lb = 20.0f * log10f(sqrtf(fft_re[pb] * fft_re[pb] +
-						fft_im[pb] * fft_im[pb]) + 1e-9f);
-		float lc = 20.0f * log10f(sqrtf(fft_re[pb + 1U] * fft_re[pb + 1U] +
-						fft_im[pb + 1U] * fft_im[pb + 1U]) + 1e-9f);
+	for (uint32_t b = 0U; b < FFT_NUM_BINS; b++) {
+		uint32_t end = MAX(fft_bar_bin[b + 1U], fft_bar_bin[b] + 1U);
+		float band = 0.0f;
+
+		for (uint32_t k = fft_bar_bin[b]; k < end; k++) {
+			band = MAX(band, fft_pow[k]);
+		}
+		float db = 10.0f * log10f(band + 1e-10f);
+		float pct = ((db + 72.0f) * 100.0f) / 72.0f;
+
+		bins[b] = (uint8_t)CLAMP(pct, 0.0f, 100.0f);
+	}
+
+	uint32_t peak_hz = 0U;
+	float mean = sum / (float)(last - first + 1U);
+
+	/* Report a peak only when a tone stands out of the noise */
+	if (peak_pow > FFT_PEAK_MIN_AMPL * FFT_PEAK_MIN_AMPL &&
+	    peak_pow > FFT_PEAK_PROMINENCE * mean) {
+		/* Parabolic interpolation of the log power around the peak bin */
+		float la = log10f(fft_pow[peak_bin - 1U] + 1e-12f);
+		float lb = log10f(fft_pow[peak_bin] + 1e-12f);
+		float lc = log10f(fft_pow[peak_bin + 1U] + 1e-12f);
 		float den = la - 2.0f * lb + lc;
 		float delta = (den != 0.0f) ? (0.5f * (la - lc) / den) : 0.0f;
 
@@ -323,14 +348,46 @@ static void compute_fft_and_level(const int16_t *mono)
 				     (float)AUDIO_SAMPLE_RATE_HZ / (float)AUDIO_FFT_SIZE + 0.5f);
 	}
 
-	last_fft_cycles = dt_cyc;
+	last_fft_cycles = k_cycle_get_32() - t0;
 
 	k_mutex_lock(&audio_lock, K_FOREVER);
 	memcpy(g_aud.fft_bins, bins, sizeof(g_aud.fft_bins));
 	g_aud.fft_peak_hz = peak_hz;
-	g_aud.fft_db = (int16_t)(dbfs * 10.0f);
-	g_aud.fft_us = dt_us;
+	g_aud.fft_us = (uint32_t)k_cyc_to_us_floor64(last_fft_cycles);
 	k_mutex_unlock(&audio_lock);
+}
+
+/**
+ * @brief Publish the block level and update the spectrum every FFT_HOP_BLOCKS blocks.
+ *
+ * @param mono One block of AUDIO_BLOCK_FRAMES mono samples.
+ */
+static void compute_fft_and_level(const int16_t *mono)
+{
+	float sum_sq = 0.0f;
+
+	for (uint32_t i = 0U; i < AUDIO_BLOCK_FRAMES; i++) {
+		float s = (float)mono[i] / 32768.0f;
+
+		sum_sq += s * s;
+	}
+
+	float rms = sqrtf(sum_sq / (float)AUDIO_BLOCK_FRAMES);
+	float dbfs = (rms > 1e-6f) ? (20.0f * log10f(rms)) : -90.0f;
+
+	last_dbfs = MAX(dbfs, -90.0f);
+	k_mutex_lock(&audio_lock, K_FOREVER);
+	g_aud.fft_db = (int16_t)(last_dbfs * 10.0f);
+	k_mutex_unlock(&audio_lock);
+
+	memmove(fft_hist, &fft_hist[AUDIO_BLOCK_FRAMES],
+		(AUDIO_FFT_SIZE - AUDIO_BLOCK_FRAMES) * sizeof(int16_t));
+	memcpy(&fft_hist[AUDIO_FFT_SIZE - AUDIO_BLOCK_FRAMES], mono,
+	       AUDIO_BLOCK_FRAMES * sizeof(int16_t));
+	/* Offset by half a hop so the FFT and the pitch estimate run in different blocks */
+	if (++fft_blocks % FFT_HOP_BLOCKS == FFT_HOP_BLOCKS / 2U) {
+		compute_spectrum();
+	}
 }
 
 /**
@@ -349,13 +406,15 @@ static uint16_t pitch_yin(void)
 	/* Compare the newest PITCH_WIN + PITCH_TAU_MAX samples (lowest latency). */
 	const float *a = pitch_buf + (PITCH_BUF_LEN - PITCH_WIN - PITCH_TAU_MAX);
 	uint32_t dip = 0U;
+	uint32_t end = PITCH_TAU_MAX;
 
 	/*
 	 * d'(tau) only depends on smaller lags, so compute lags in order and stop one lag
-	 * after the first dip below the threshold stops falling (its local minimum).
+	 * after the first dip below the threshold stops falling (its local minimum), then
+	 * carry on to twice that lag for the octave check.
 	 */
 	pitch_cmnd[0] = 1.0f;
-	for (uint32_t tau = 1U; tau <= PITCH_TAU_MAX; tau++) {
+	for (uint32_t tau = 1U; tau <= end; tau++) {
 		const float *b = a + tau;
 		/* Four partial sums break the FPU add dependency chain. */
 		float d0 = 0.0f;
@@ -380,12 +439,15 @@ static uint16_t pitch_yin(void)
 		run_sum += d;
 		pitch_cmnd[tau] = (run_sum > 0.0f) ? ((d * (float)tau) / run_sum) : 1.0f;
 
+		if (found != 0U) {
+			continue;
+		}
 		if (dip != 0U) {
 			if (pitch_cmnd[tau] < pitch_cmnd[dip]) {
 				dip = tau;
 			} else {
 				found = dip;
-				break;
+				end = MIN(2U * found + 2U, PITCH_TAU_MAX);
 			}
 		} else if (tau >= PITCH_TAU_MIN && pitch_cmnd[tau] < PITCH_THRESHOLD) {
 			dip = tau;
@@ -396,6 +458,23 @@ static uint16_t pitch_yin(void)
 	}
 	if (found == 0U) {
 		return 0U;
+	}
+
+	/*
+	 * Voiced sounds with strong even harmonics dip at half the period first. Take the
+	 * double lag when it matches clearly better and the first dip was not near perfect.
+	 */
+	if (pitch_cmnd[found] > PITCH_OCTAVE_MIN && 2U * found + 2U <= end) {
+		uint32_t best = 2U * found - 2U;
+
+		for (uint32_t tau = best + 1U; tau <= 2U * found + 2U; tau++) {
+			if (pitch_cmnd[tau] < pitch_cmnd[best]) {
+				best = tau;
+			}
+		}
+		if (pitch_cmnd[best] < PITCH_OCTAVE_RATIO * pitch_cmnd[found]) {
+			found = best;
+		}
 	}
 
 	float t = (float)found;
@@ -417,12 +496,68 @@ static uint16_t pitch_yin(void)
 }
 
 /**
+ * @brief Strongest averaged bin power within two bins of a frequency.
+ * @param bin Frequency in FFT bins, at least 2 and below the last bin by 2.
+ */
+static float peak_near(float bin)
+{
+	uint32_t k = (uint32_t)(bin + 0.5f);
+	float best = 0.0f;
+
+	for (uint32_t j = k - 2U; j <= k + 2U; j++) {
+		best = MAX(best, fft_pow[j]);
+	}
+
+	return best;
+}
+
+/**
+ * @brief Fundamental of a voice, judged by the harmonics in the spectrum.
+ *
+ * A pure tone is periodic too, but has a single spectral line. A harmonic counts
+ * when it stands out of the valleys half a fundamental away, so a very strong
+ * fundamental does not hide the weak upper ones.
+ *
+ * @param f0 Fundamental found by YIN, in Hz.
+ * @return f0, doubled if YIN landed an octave low, or 0 when it is not a voice.
+ */
+static uint16_t voice_fundamental(uint16_t f0)
+{
+	float step = (float)f0 * (float)AUDIO_FFT_SIZE / (float)AUDIO_SAMPLE_RATE_HZ;
+	uint32_t found = 0U;
+
+	if (peak_near(step) < VOICE_SUBHARMONIC * peak_near(2.0f * step)) {
+		f0 *= 2U;
+		step *= 2.0f;
+	}
+
+	for (uint32_t h = 1U; h <= VOICE_HARMONICS && found < VOICE_MIN_HARMONICS; h++) {
+		float bin = (float)h * step;
+
+		if (bin + step >= (float)(AUDIO_FFT_SIZE / 2U)) {
+			break;
+		}
+
+		float power = peak_near(bin);
+		float valleys = 0.5f * (fft_pow[(uint32_t)(bin - 0.5f * step + 0.5f)] +
+					fft_pow[(uint32_t)(bin + 0.5f * step + 0.5f)]);
+
+		if (power > VOICE_HARMONIC_MIN_POW &&
+		    power > VOICE_HARMONIC_PROMINENCE * valleys) {
+			found++;
+		}
+	}
+
+	return (found >= VOICE_MIN_HARMONICS) ? f0 : 0U;
+}
+
+/**
  * @brief Feed one audio block to the pitch estimator and publish F0 periodically.
- * @param mono Mono 48 kHz block of AUDIO_FFT_SIZE samples.
+ * @param mono Mono 48 kHz block of AUDIO_BLOCK_FRAMES samples.
  */
 static void pitch_feed(const int16_t *mono)
 {
-	const uint32_t n_out = AUDIO_FFT_SIZE / PITCH_DECIM;
+	const uint32_t n_out = AUDIO_BLOCK_FRAMES / PITCH_DECIM;
 
 	memmove(pitch_buf, pitch_buf + n_out, (PITCH_BUF_LEN - n_out) * sizeof(float));
 	for (uint32_t i = 0U; i < n_out; i++) {
@@ -464,8 +599,20 @@ static void pitch_feed(const int16_t *mono)
 		pitch_prev = pub;
 	}
 
+	/* Publish a voice fundamental only, held over short pauses */
+	uint16_t voiced = (pub != 0U) ? voice_fundamental(pub) : 0U;
+
+	if (voiced != 0U) {
+		voice_hz = voiced;
+		voice_hold = VOICE_HOLD_RUNS;
+	} else if (voice_hold > 0U) {
+		voice_hold--;
+	} else {
+		voice_hz = 0U;
+	}
+
 	k_mutex_lock(&audio_lock, K_FOREVER);
-	g_aud.pitch_hz = pub;
+	g_aud.pitch_hz = voice_hz;
 	g_aud.pitch_us = dt_us;
 	k_mutex_unlock(&audio_lock);
 }
@@ -483,7 +630,6 @@ static void generate_tx_block(int16_t *out_mono, const int16_t *mic_mono)
 	k_mutex_lock(&audio_lock, K_FOREVER);
 	bool active = g_aud.playing && !g_aud.paused;
 	enum audio_source src = g_aud.src;
-	bool rec_now = g_aud.recording;
 
 	if (!active) {
 		memset(out_mono, 0, AUDIO_BLOCK_FRAMES * sizeof(int16_t));
@@ -495,11 +641,11 @@ static void generate_tx_block(int16_t *out_mono, const int16_t *mic_mono)
 
 	switch (src) {
 	case AUDIO_SRC_MIC:
-		/* Suppress speaker feedback while recording unless routed strictly to BT */
-		if (rec_now && g_aud.out == AUDIO_OUT_SPEAKER) {
-			memset(out_mono, 0, AUDIO_BLOCK_FRAMES * sizeof(int16_t));
-		} else {
+		/* Monitoring the mic on the on-board speaker howls: Bluetooth sink only */
+		if (g_aud.out == AUDIO_OUT_BT) {
 			memcpy(out_mono, mic_mono, AUDIO_BLOCK_FRAMES * sizeof(int16_t));
+		} else {
+			memset(out_mono, 0, AUDIO_BLOCK_FRAMES * sizeof(int16_t));
 		}
 		break;
 
@@ -834,56 +980,6 @@ static void rec_normalize_handler(struct k_work *work)
 	rec_apply_noise_gate(rec_pcm_buf, n);
 }
 
-/** Fixed index within each RX block where the DMA re-arm gap step appears. */
-#define RX_GAP_IDX 2U
-/** Length of the decaying offset ramp applied after the gap step. */
-#define RX_GAP_RAMP 48U
-/** Step detection threshold as a multiple of the reference slope. */
-#define RX_GAP_K 1.0f
-/** Number of raw samples kept from the previous block. */
-#define RX_TAIL_LEN 16U
-
-static float rx_prev_tail[RX_TAIL_LEN];
-static float rx_work[AUDIO_BLOCK_FRAMES];
-static uint32_t rx_gap_fixes;
-
-/**
- * @brief Conceal the step caused by the I2S RX DMA re-arm gap in one block.
- * @param x Mono samples of the block (corrected in place).
- * @param n Number of samples in @p x.
- */
-static void rx_conceal_block_step(float *x, uint32_t n)
-{
-	if (n <= RX_GAP_IDX || n < RX_TAIL_LEN) {
-		return;
-	}
-
-	float pred = 2.0f * x[1] - x[0];
-	float step = x[RX_GAP_IDX] - pred;
-	float ref = 0.0f;
-
-	/* Mean |diff| over the 15 differences ending at the pair (x[0], x[1]). */
-	for (uint32_t k = 3U; k < RX_TAIL_LEN + 2U; k++) {
-		float cur = (k >= RX_TAIL_LEN) ? x[k - RX_TAIL_LEN] : rx_prev_tail[k];
-		float prv = (k - 1U >= RX_TAIL_LEN) ? x[k - 1U - RX_TAIL_LEN] :
-							rx_prev_tail[k - 1U];
-
-		ref += fabsf(cur - prv);
-	}
-	ref = ref / 15.0f + 1.0f;
-
-	if (fabsf(step) > RX_GAP_K * ref) {
-		for (uint32_t j = 0U; j < RX_GAP_RAMP && (RX_GAP_IDX + j) < n; j++) {
-			x[RX_GAP_IDX + j] -= step * (1.0f - (float)j / (float)RX_GAP_RAMP);
-		}
-		rx_gap_fixes++;
-	}
-
-	for (uint32_t k = 0U; k < RX_TAIL_LEN; k++) {
-		rx_prev_tail[k] = x[n - RX_TAIL_LEN + k];
-	}
-}
-
 /**
  * @brief Audio and FFT worker thread running full-duplex I2S0 at 48 kHz.
  * @param p1 Unused thread argument 1.
@@ -938,7 +1034,6 @@ static void audio_dsp_thread(void *p1, void *p2, void *p3)
 				mic_hpf[s].z1 = 0.0f;
 				mic_hpf[s].z2 = 0.0f;
 			}
-			memset(rx_prev_tail, 0, sizeof(rx_prev_tail));
 			(void)start_i2s_duplex();
 			k_sleep(K_MSEC(backoff_ms));
 			backoff_ms = MIN(backoff_ms * 2U, 1000U);
@@ -950,12 +1045,7 @@ static void audio_dsp_thread(void *p1, void *p2, void *p3)
 		const int16_t *rx_stereo = (const int16_t *)rx_blk;
 
 		for (uint32_t i = 0U; i < AUDIO_BLOCK_FRAMES; i++) {
-			rx_work[i] = (float)rx_stereo[i * 2U];
-		}
-		rx_conceal_block_step(rx_work, AUDIO_BLOCK_FRAMES);
-
-		for (uint32_t i = 0U; i < AUDIO_BLOCK_FRAMES; i++) {
-			float y = biquad_run(&mic_hpf[0], rx_work[i]);
+			float y = biquad_run(&mic_hpf[0], (float)rx_stereo[i * 2U]);
 
 			y = biquad_run(&mic_hpf[1], y);
 			y += (y >= 0.0f) ? 0.5f : -0.5f;
