@@ -34,6 +34,7 @@
 #include "led_ctrl.h"
 #include "tft_ui.h"
 #include "web_server.h"
+#include "wifi_ctrl.h"
 
 extern struct k_heap _system_heap;
 extern char _end[];
@@ -481,8 +482,11 @@ static void net_event_handler(struct net_mgmt_event_callback *cb,
 			      struct net_if *iface)
 {
 	ARG_UNUSED(cb);
-	ARG_UNUSED(iface);
 
+	/* link_up and the address shown on the displays are Ethernet's. */
+	if (iface != eth_iface) {
+		return;
+	}
 	if (mgmt_event == NET_EVENT_IF_UP) {
 		link_up = true;
 	} else if (mgmt_event == NET_EVENT_IF_DOWN) {
@@ -847,6 +851,8 @@ int main(void)
 		(void)mbox_set_enabled_dt(&mbox_rx, true);
 	}
 
+	eth_iface = net_if_lookup_by_dev(DEVICE_DT_GET(DT_NODELABEL(eth)));
+
 	net_mgmt_init_event_callback(&if_mgmt_cb, net_event_handler,
 				     NET_EVENT_IF_UP | NET_EVENT_IF_DOWN);
 	net_mgmt_add_event_callback(&if_mgmt_cb);
@@ -860,7 +866,6 @@ int main(void)
 		printk("[ERR] net_icmp_init_ctx failed\n");
 	}
 
-	eth_iface = net_if_lookup_by_dev(DEVICE_DT_GET(DT_NODELABEL(eth)));
 	if (eth_iface != NULL) {
 		link_up = net_if_is_carrier_ok(eth_iface);
 		net_dhcpv4_start(eth_iface);
@@ -869,6 +874,7 @@ int main(void)
 		printk("[ERR] No Ethernet interface found\n");
 	}
 
+	wifi_ctrl_init();
 	web_server_start();
 #ifdef CONFIG_NET_ZPERF
 	start_zperf_servers();

@@ -38,6 +38,14 @@ void web_pcm_ingest(struct pcm_ingest_state *st, uint8_t *buf, size_t len);
 size_t web_json_escape(char *dst, size_t dst_len, const char *src);
 
 /**
+ * @brief Render the Wi-Fi state as JSON members, each preceded by a comma.
+ * @param dst Destination buffer.
+ * @param cap Destination size.
+ * @return Length written, or @p cap when it does not fit.
+ */
+size_t web_wifi_json(char *dst, size_t cap);
+
+/**
  * @brief Apply one control command; shared by the POST routes and the WebSocket.
  * @param path Request path without query.
  * @param query Query string without '?', may be empty.

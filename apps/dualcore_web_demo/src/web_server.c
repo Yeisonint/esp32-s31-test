@@ -10,6 +10,7 @@
 #include "bt_audio.h"
 #include "docs_bundle.h"
 #include "led_ctrl.h"
+#include "wifi_ctrl.h"
 
 #include <errno.h>
 #include <stdio.h>
@@ -26,7 +27,7 @@
 #include <zephyr/sys/printk.h>
 #include <zephyr/sys/util.h>
 
-#define JSON_BUF_SIZE    8192
+#define JSON_BUF_SIZE    10240
 #define PCM_CHUNK_BYTES  2048
 #define WEB_BODY_MAX     512
 #define WEB_SEND_TIMEOUT_S 5
@@ -313,10 +314,49 @@ static int build_status_json(void)
 	}
 
 	if (off > 0 && (size_t)off < sizeof(json_buf) - 4U) {
-		off += snprintf(json_buf + off, sizeof(json_buf) - (size_t)off, "]}");
+		off += snprintf(json_buf + off, sizeof(json_buf) - (size_t)off, "]");
+		off += (int)web_wifi_json(json_buf + off, sizeof(json_buf) - (size_t)off);
+	}
+
+	if (off > 0 && (size_t)off < sizeof(json_buf) - 2U) {
+		off += snprintf(json_buf + off, sizeof(json_buf) - (size_t)off, "}");
 		return off;
 	}
 	return -ENOMEM;
+}
+
+size_t web_wifi_json(char *dst, size_t cap)
+{
+	static const char *const states[] = {
+		"off", "idle", "connecting", "connected", "failed",
+	};
+	static struct wifi_ctrl_status __attribute__((section(".ext_ram.bss"))) st;
+	static K_MUTEX_DEFINE(st_lock); /* HTTP and WebSocket threads */
+	char esc[WIFI_CTRL_SSID_LEN * 2U + 8U];
+	size_t off;
+
+	k_mutex_lock(&st_lock, K_FOREVER);
+	wifi_ctrl_get_status(&st);
+	web_json_escape(esc, sizeof(esc), st.ssid);
+	off = (size_t)snprintf(dst, cap,
+			       ",\"wifi_state\":\"%s\",\"wifi_scanning\":%s,"
+			       "\"wifi_saved\":%s,\"wifi_ssid\":\"%s\",\"wifi_ip\":\"%s\","
+			       "\"wifi_aps\":[",
+			       states[st.state], st.scanning ? "true" : "false",
+			       st.saved ? "true" : "false", esc, st.ip);
+	for (size_t i = 0U; i < st.ap_count && off < cap; i++) {
+		web_json_escape(esc, sizeof(esc), st.aps[i].ssid);
+		off += (size_t)snprintf(dst + off, cap - off,
+					"%s{\"ssid\":\"%s\",\"rssi\":%d,\"sec\":%u}",
+					(i == 0U) ? "" : ",", esc, (int)st.aps[i].rssi,
+					(unsigned int)st.aps[i].security);
+	}
+	k_mutex_unlock(&st_lock);
+
+	if (off < cap) {
+		off += (size_t)snprintf(dst + off, cap - off, "]");
+	}
+	return MIN(off, cap);
 }
 
 static void put_le16(uint8_t *dst, uint16_t v)
@@ -391,6 +431,29 @@ static void ingest_pcm_body(struct pcm_ingest_state *st, const uint8_t *data, si
  * @brief Apply an audio transport/mixer command.
  * @param params URL-encoded key=value list.
  */
+/**
+ * @brief POST /api/wifi/connect: form body ssid=&psk=&sec=.
+ * @param body Request body; never taken from the query, which may be logged.
+ * @return 0 or a negative errno from wifi_ctrl_connect().
+ */
+static int handle_wifi_connect(const char *body)
+{
+	char ssid[WIFI_CTRL_SSID_LEN + 2U] = "";
+	char psk[WIFI_CTRL_PSK_LEN + 2U] = "";
+	char sec[8] = "1";
+
+	/* One byte of slack in each buffer: over-long values are rejected, not cut. */
+	(void)param_get(body, "ssid", ssid, sizeof(ssid));
+	(void)param_get(body, "psk", psk, sizeof(psk));
+	(void)param_get(body, "sec", sec, sizeof(sec));
+	int security = atoi(sec);
+
+	if (security < 0 || security > UINT8_MAX) {
+		return -EINVAL;
+	}
+	return wifi_ctrl_connect(ssid, psk, (uint8_t)security);
+}
+
 static void handle_audio_control(const char *params)
 {
 	char val[32];
@@ -526,6 +589,23 @@ int web_command(const char *path, const char *query, const char *body, const cha
 		*reply = "connecting";
 	} else if (strcmp(path, "/api/bt/disconnect") == 0) {
 		(void)bt_audio_disconnect();
+	} else if (strcmp(path, "/api/wifi/scan") == 0) {
+		if (wifi_ctrl_scan() != 0) {
+			*reply = "no wifi";
+			return 409;
+		}
+		*reply = "scanning";
+	} else if (strcmp(path, "/api/wifi/connect") == 0) {
+		if (handle_wifi_connect(body) != 0) {
+			*reply = "wifi connect err";
+			return 400;
+		}
+		*reply = "connecting";
+	} else if (strcmp(path, "/api/wifi/forget") == 0) {
+		if (wifi_ctrl_forget() != 0) {
+			*reply = "no wifi";
+			return 409;
+		}
 	} else if (strcmp(path, "/api/led/set") == 0) {
 		handle_led_control(params);
 	} else {
@@ -927,6 +1007,9 @@ WEB_ROUTE(r_bt_scan, HTTP_POST, "/api/bt/scan", route_command);
 WEB_ROUTE(r_bt_conn, HTTP_POST, "/api/bt/connect", route_command);
 WEB_ROUTE(r_bt_disc, HTTP_POST, "/api/bt/disconnect", route_command);
 WEB_ROUTE(r_led, HTTP_POST, "/api/led/set", route_command);
+WEB_ROUTE(r_wifi_scan, HTTP_POST, "/api/wifi/scan", route_command);
+WEB_ROUTE(r_wifi_conn, HTTP_POST, "/api/wifi/connect", route_command);
+WEB_ROUTE(r_wifi_forget, HTTP_POST, "/api/wifi/forget", route_command);
 
 void web_server_start(void)
 {

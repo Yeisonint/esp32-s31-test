@@ -39,7 +39,7 @@
 #define WS_MAX_CLIENTS   4
 #define WS_RX_BUF_SIZE   2048
 #define WS_MIC_MAX_SAMPLES (AUDIO_SAMPLE_RATE_HZ / 5U) /* 200 ms of latency at most */
-#define WS_MSG_SIZE      8192
+#define WS_MSG_SIZE      10240
 #define WS_GROUP_SIZE    3072
 #define WS_STACK_SIZE    6144
 #define WS_POLL_MS       10
@@ -85,7 +85,7 @@ struct ws_group {
 static uint8_t PSRAM ws_rx_buf[WS_MAX_CLIENTS + 1][WS_RX_BUF_SIZE];
 static struct ws_client PSRAM clients[WS_MAX_CLIENTS];
 static struct app_status_snapshot PSRAM snap;
-static struct ws_group PSRAM grp_state, grp_slow, grp_bt;
+static struct ws_group PSRAM grp_state, grp_slow, grp_bt, grp_wifi;
 static char PSRAM scratch[WS_GROUP_SIZE];
 static char PSRAM delta_msg[WS_MSG_SIZE];
 static char PSRAM full_msg[WS_MSG_SIZE];
@@ -360,6 +360,11 @@ static void build_bt_devs(struct jbuf *j)
 	jadd(j, "]");
 }
 
+static void build_wifi(struct jbuf *j)
+{
+	j->len = MIN(j->len + web_wifi_json(j->p + j->len, j->cap - j->len), j->cap);
+}
+
 /**
  * @brief Render a group and record whether it differs from the last rendering.
  * @param g Group cache.
@@ -417,10 +422,11 @@ static void build_message(struct jbuf *j, bool full, size_t touch_new)
 	for (size_t i = 0; i < FFT_NUM_BINS; i++) {
 		jadd(j, "%s%u", (i == 0U) ? "" : ",", snap.fft_bins[i]);
 	}
-	jadd(j, "]%s%s%s",
+	jadd(j, "]%s%s%s%s",
 	     (full || grp_state.changed) ? grp_state.text : "",
 	     (full || grp_slow.changed) ? grp_slow.text : "",
-	     (full || grp_bt.changed) ? grp_bt.text : "");
+	     (full || grp_bt.changed) ? grp_bt.text : "",
+	     (full || grp_wifi.changed) ? grp_wifi.text : "");
 	if (full) {
 		add_touch(j, "touch_history", snap.touch_hist_len);
 	} else if (touch_new > 0U) {
@@ -444,6 +450,7 @@ static void ws_push(int64_t now)
 	app_get_status_snapshot(&snap);
 	group_update(&grp_state, build_state);
 	group_update(&grp_bt, build_bt_devs);
+	group_update(&grp_wifi, build_wifi);
 	if (now >= next_slow_ms) {
 		next_slow_ms = now + WS_SLOW_MS;
 		group_update(&grp_slow, build_slow);

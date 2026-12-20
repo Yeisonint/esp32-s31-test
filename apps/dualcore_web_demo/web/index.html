@@ -16,9 +16,9 @@ h1{margin:0;font-size:16px;color:var(--acc)}
 .bd.off{background:var(--dng)}
 main{display:grid;grid-template-columns:1fr;gap:12px;padding:12px;max-width:1280px;margin:0 auto;align-items:start}
 .card{background:var(--card);border:1px solid var(--bdr);border-radius:10px;padding:12px;min-width:0}
-#c0{grid-area:sys}#c1{grid-area:aud}#c2{grid-area:fft}#c3{grid-area:bt}#c4{grid-area:tch}
-main{grid-template-areas:"sys" "aud" "fft" "bt" "tch"}.col{display:contents}
-@media(min-width:760px){main{grid-template-columns:1fr 1fr;grid-template-areas:"sys aud" "fft bt" "tch tch"}}
+#c0{grid-area:sys}#c1{grid-area:aud}#c2{grid-area:fft}#c3{grid-area:bt}#c4{grid-area:tch}#c5{grid-area:wifi}
+main{grid-template-areas:"sys" "wifi" "aud" "fft" "bt" "tch"}.col{display:contents}
+@media(min-width:760px){main{grid-template-columns:1fr 1fr;grid-template-areas:"sys aud" "wifi fft" "bt tch"}}
 @media(min-width:1200px){main{grid-template-columns:1fr 1fr 1fr;grid-template-areas:none}.col{display:flex;flex-direction:column;gap:12px}.col>.card{grid-area:auto}#c4{order:-1}}
 h2{margin:0 0 6px;font-size:13px;letter-spacing:1px;color:var(--acc)}
 #pt{font-size:26px;font-weight:700;margin:2px 0 6px}
@@ -29,12 +29,12 @@ font:700 12px system-ui,sans-serif;text-transform:uppercase;cursor:pointer;text-
 .k{display:flex;justify-content:space-between;gap:8px;padding:3px 0;border-bottom:1px solid var(--bdr)}
 .k span:first-child{color:var(--mut)}
 .m{color:var(--mut);font-size:12px}
-input[type=text]{flex:1;min-width:120px;background:var(--inset);color:var(--txt);border:1px solid var(--bdr);border-radius:6px;padding:6px}
+input[type=text],input[type=password]{flex:1;min-width:120px;background:var(--inset);color:var(--txt);border:1px solid var(--bdr);border-radius:6px;padding:6px}
 input[type=range]{flex:1;accent-color:var(--acc)}
 #cv{display:block;width:240px;max-width:100%;height:auto;background:var(--inset);border:1px solid var(--bdr);border-radius:6px;margin:0 auto}
 .pg{height:6px;background:var(--inset);border-radius:9px;overflow:hidden}
 .pg div{height:100%;width:0;background:var(--acc)}
-#bl button{display:block;width:100%;margin:4px 0;text-align:left;text-transform:none}
+#bl button,#wl button{display:block;width:100%;margin:4px 0;text-align:left;text-transform:none}
 #fc{display:block;width:100%;background:var(--inset);border-radius:6px;margin-bottom:6px}
 #tf{margin-top:6px;color:var(--mut);text-align:center}
 </style></head><body>
@@ -54,6 +54,18 @@ input[type=range]{flex:1;accent-color:var(--acc)}
 <button onclick="post('/api/oled/reset')">Reset OLED</button></div>
 <div class="r"><input id="ti" type="text" placeholder="TFT text"><button class="pri" onclick="txt('/api/tft/text','ti')">Set TFT</button></div>
 <div class="r"><input id="oi" type="text" placeholder="OLED line1|line2|line3"><button class="pri" onclick="txt('/api/oled/text','oi')">Set OLED</button></div>
+</div>
+
+<div id="c5" class="card"><h2>WIFI</h2>
+<div class="k"><span>State</span><span id="ws"></span></div>
+<div class="k"><span>IP</span><span id="wip"></span></div>
+<div class="r"><button class="pri" onclick="post('/api/wifi/scan')">Scan</button>
+<button class="dng" onclick="post('/api/wifi/forget')">Forget</button></div>
+<div class="r"><input id="wn" type="text" maxlength="32" placeholder="SSID">
+<input id="wp" type="password" maxlength="64" placeholder="Password" autocomplete="off">
+<button id="we" onclick="weye($('wp').type=='password')">Show</button>
+<button class="go" onclick="wjoin()">Connect</button></div>
+<div id="wl"></div>
 </div>
 
 </div><div class="col"><div id="c1" class="card"><h2>AUDIO</h2>
@@ -143,6 +155,14 @@ f('ls',M[lm]+' '+s.led_brightness+'%');M.forEach((_,i)=>tg($('lms').children[i],
 f('bs',s.bt_connected?s.bt_conn_name||s.bt_conn_mac:s.bt_scanning?'Scanning...':s.bt_ready?'Idle':'Unavailable');
 if(!m.bt_devs)return;const l=$('bl');l.textContent='';m.bt_devs.forEach(d=>{const b=document.createElement('button');
 b.textContent=(d.name||d.mac)+' ('+d.rssi+')';b.onclick=()=>post('/api/bt/connect?mac='+encodeURIComponent(d.mac)+'&type='+d.type);l.appendChild(b)})}
+let wsec=1,wsel='',wapj='';
+function weye(v){$('wp').type=v?'text':'password';$('we').textContent=v?'Hide':'Show'}
+function wjoin(){const n=$('wn').value,p=$('wp').value;if(!n)return;if(p&&p.length<8){alert('Password needs 8 or more characters');return}
+post('/api/wifi/connect','ssid='+encodeURIComponent(n)+'&psk='+encodeURIComponent(p)+'&sec='+(n==wsel?wsec:1));$('wp').value='';weye(false)}
+function wshow(){const s=st;$('ws').textContent=s.wifi_scanning?'Scanning...':s.wifi_state.toUpperCase()+(s.wifi_ssid?' '+s.wifi_ssid:'')+(s.wifi_saved?' (saved)':'');
+$('wip').textContent=s.wifi_ip||'-';const j=JSON.stringify(s.wifi_aps);if(j==wapj)return;wapj=j;const l=$('wl');l.textContent='';
+s.wifi_aps.forEach(a=>{const b=document.createElement('button');b.textContent=a.ssid+' ('+a.rssi+' dBm) '+(a.sec?'secured':'open');
+b.onclick=()=>{wsel=a.ssid;wsec=a.sec;$('wn').value=a.ssid;$('wp').value='';$('wp').focus()};l.appendChild(b)})}
 function fast(){const s=st,f=(a,b)=>$(a).textContent=b,c=$('fc').getContext('2d');
 f('pt',s.pitch_hz?s.pitch_hz+' Hz':'-- Hz');f('pk',s.fft_peak_hz+' Hz');f('lv',(s.fft_db/10).toFixed(1)+' dBFS');
 c.fillStyle='#070E1A';c.fillRect(0,0,320,100);
@@ -150,7 +170,7 @@ c.fillStyle='#070E1A';c.fillRect(0,0,320,100);
 function badge(on){$('bd').className=on?'bd':'bd off';$('bd').textContent=on?'ONLINE':'OFFLINE'}
 function apply(m){if(m.pong)return;Object.assign(st,m);t0=performance.now();
 if(m.touch_ev)st.touch_history=(st.touch_history||[]).concat(m.touch_ev).slice(-32);
-fast();if('link_up' in m||'cpu0_load_pct' in m||m.bt_devs)show(m);
+fast();if('wifi_state' in m)wshow();if('link_up' in m||'cpu0_load_pct' in m||m.bt_devs)show(m);
 if(m.touch_ev||'touch_x' in m)draw()}
 function connect(){const s=new WebSocket((location.protocol=='https:'?'wss://':'ws://')+location.host+'/ws');
 ws=s;rx=0;last=performance.now();let acked=0;

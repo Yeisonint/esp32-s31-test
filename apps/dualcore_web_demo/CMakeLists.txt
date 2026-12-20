@@ -12,6 +12,7 @@ target_sources(app PRIVATE
   src/tft_ui.c
   src/web_server.c
   src/web_ws.c
+  src/wifi_ctrl.c
   ../common/weact_tft/weact_tft_pads.c
 )
 
