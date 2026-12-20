@@ -21,10 +21,11 @@ static const struct device *const led_dev = DEVICE_DT_GET_OR_NULL(LED_STRIP_NODE
 static K_MUTEX_DEFINE(led_lock);
 
 static bool g_led_ready;
-static enum led_mode g_mode = LED_MODE_STATUS;
+/* Boot default: LED off, with the TFT "GRN" preset (0x00E676) preselected. */
+static enum led_mode g_mode = LED_MODE_OFF;
 static uint8_t g_r = 0U;
-static uint8_t g_g = 229U;
-static uint8_t g_b = 255U;
+static uint8_t g_g = 230U;
+static uint8_t g_b = 118U;
 static uint8_t g_brightness = 25U;
 static struct led_rgb g_last_px = { .r = 255U, .g = 255U, .b = 255U };
 static bool g_have_last;
