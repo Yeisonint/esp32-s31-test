@@ -537,7 +537,7 @@ int web_command(const char *path, const char *query, const char *body, const cha
 
 /**
  * @brief Lower the HTTP server thread from its cooperative default so audio and UI can
- *        preempt it, called from every callback that runs on that thread.
+ *        preempt it. Called at socket creation and from the callbacks that run on that thread.
  */
 void web_thread_prepare(void)
 {
@@ -867,6 +867,8 @@ static int https_socket_create(const struct http_service_desc *svc, int af, int 
 	int fd = zsock_socket(af, NET_SOCK_STREAM, proto);
 
 	ARG_UNUSED(svc);
+	/* Runs on the server thread at start-up: lower it before the first handshake. */
+	web_thread_prepare();
 	if (fd >= 0 && zsock_setsockopt(fd, ZSOCK_SOL_TLS, ZSOCK_TLS_SESSION_CACHE, &cache,
 					sizeof(cache)) < 0) {
 		printk("[WRN] TLS session cache not enabled: %d\n", errno);
