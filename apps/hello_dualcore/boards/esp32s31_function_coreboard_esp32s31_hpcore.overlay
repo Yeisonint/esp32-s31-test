@@ -8,6 +8,12 @@
 #include <zephyr/dt-bindings/pinctrl/esp32s31-pinctrl.h>
 
 / {
+	chosen {
+		/* The board's USB port is USB-Serial/JTAG, not UART0. */
+		zephyr,console = &usb_serial;
+		zephyr,shell-uart = &usb_serial;
+	};
+
 	zephyr,user {
 		tft-bl-gpios = <&gpio1 17 GPIO_ACTIVE_HIGH>;                  /* GPIO49 */
 		tft-res-gpios = <&gpio1 15 GPIO_ACTIVE_LOW>;                  /* GPIO47 */
@@ -22,6 +28,10 @@
  */
 &twai0 {
 	status = "disabled";
+};
+
+&usb_serial {
+	status = "okay";
 };
 
 /* Enable LP UART for LP core console output */

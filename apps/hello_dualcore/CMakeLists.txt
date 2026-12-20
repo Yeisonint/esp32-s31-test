@@ -5,4 +5,4 @@ set(REMOTE_ZEPHYR_DIR ${CMAKE_CURRENT_BINARY_DIR}/../hello_dualcore_lpcore/zephy
 find_package(Zephyr REQUIRED HINTS $ENV{ZEPHYR_BASE})
 project(hello_dualcore)
 
-target_sources(app PRIVATE src/main.c)
+target_sources(app PRIVATE src/main.c src/cpu1_probe.c src/cpu1_start.S)

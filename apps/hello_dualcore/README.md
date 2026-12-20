@@ -7,6 +7,18 @@ Dual-core Zephyr sysbuild example for **ESP32-S31-Function-CoreBoard-1** that bu
 
 ---
 
+## HP CPU1 Boot Proof (no SMP)
+
+[`src/cpu1_probe.c`](./src/cpu1_probe.c) starts the second HP core without a kernel on it: the entry stub,
+stack and vector tables ([`src/cpu1_start.S`](./src/cpu1_start.S)) belong to the app, Zephyr stays single
+core on CPU0. At boot it checks cross-core interrupts in both directions, execution from flash and PSRAM
+coherence, then prints one `CPU1 PROBE OK|FAIL` line. CPU1 then increments the counter shown in the heartbeat.
+
+Sending `r` on the console reboots the board (warm). `.agents/lib/check.sh hello_cpu1` does that 20 times
+and checks the probe line each time.
+
+---
+
 ## Devicetree Conflict Resolution (`&twai0`)
 
 In Zephyr's default board devicetree (`esp32s31_function_coreboard_hpcore.dts`), `&twai0` is enabled on `GPIO44` (`TWAI0_TX`) and `GPIO45` (`TWAI0_RX`).
@@ -59,7 +71,7 @@ Run with `-c hp` because sysbuild compiles `mcuboot`, `hello_dualcore` (HP core)
 # Build MCUboot + HP core + LP core
 ./scripts/build.sh -c hp hello_dualcore
 
-# Flash all images and open HP core UART0 serial monitor
+# Flash all images and open the HP core console (USB-Serial/JTAG)
 ./scripts/flash.sh hello_dualcore -m
 ```
 
