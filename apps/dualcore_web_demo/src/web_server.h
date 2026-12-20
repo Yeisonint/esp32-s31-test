@@ -11,4 +11,9 @@
  */
 void web_server_start(void);
 
+/**
+ * @brief Ask the WebSocket thread to push new touch records without waiting.
+ */
+void web_server_notify_touch(void);
+
 #endif /* DUALCORE_WEB_DEMO_WEB_SERVER_H_ */

@@ -10,16 +10,16 @@ Environment: BOARD_PORT (default /dev/ttyACM0).
 """
 
 import array
+import http.client as http_client
 import io
 import json
 import math
 import os
 import re
 import subprocess
+import ssl
 import sys
 import time
-import urllib.error
-import urllib.request
 import wave
 
 PORT = os.environ.get("BOARD_PORT", "/dev/ttyACM0")
@@ -53,6 +53,10 @@ def shell(commands):
     return out
 
 
+# The board certificate is self-signed.
+TLS = ssl._create_unverified_context()
+
+
 def board_ip():
     text = shell(["net iface"])["net iface"]
     found = [a for a in re.findall(r"\b(?:\d{1,3}\.){3}\d{1,3}\b", text)
@@ -60,14 +64,25 @@ def board_ip():
     return found[0] if found else None
 
 
+# One kept-alive connection, like a browser: every TLS handshake costs the board ~0.6 s.
+_conn = None
+
+
 def http(ip, path, data=None, headers=None):
-    req = urllib.request.Request(f"http://{ip}{path}", data=data, headers=headers or {},
-                                 method="GET" if data is None else "POST")
-    try:
-        with urllib.request.urlopen(req, timeout=10) as rsp:
+    global _conn
+    for attempt in range(2):
+        if _conn is None:
+            _conn = http_client.HTTPSConnection(ip, context=TLS, timeout=10)
+        try:
+            _conn.request("GET" if data is None else "POST", path, body=data,
+                          headers=headers or {})
+            rsp = _conn.getresponse()
             return rsp.status, rsp.headers, rsp.read()
-    except urllib.error.HTTPError as err:
-        return err.code, err.headers, b""
+        except (OSError, http_client.HTTPException):
+            _conn.close()
+            _conn = None
+            if attempt:
+                raise
 
 
 def status(ip):

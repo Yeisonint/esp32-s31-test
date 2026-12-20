@@ -42,6 +42,8 @@ extern char user_sram_end[];
 extern char _ext_ram_start[];
 extern char _ext_ram_end[];
 
+/* LVGL only redraws what a UI refresh changes, so this period caps the TFT frame rate. */
+#define UI_REFRESH_MS    50
 #define OLED_WIDTH       128
 #define OLED_HEIGHT      32
 #define ZEPHYR_USER_NODE DT_PATH(zephyr_user)
@@ -120,6 +122,7 @@ static uint32_t touch_total_count;
 static struct touch_event_rec __attribute__((section(".ext_ram.bss"))) touch_hist[TOUCH_HISTORY_MAX];
 static size_t touch_hist_count;
 static size_t touch_hist_head;
+static uint32_t touch_hist_seq;
 static int32_t touch_last_rec_x;
 static int32_t touch_last_rec_y;
 static int64_t touch_last_rec_ms;
@@ -290,6 +293,7 @@ static void touch_hist_push(int32_t x, int32_t y, bool pressed)
 	if (touch_hist_count < TOUCH_HISTORY_MAX) {
 		touch_hist_count++;
 	}
+	touch_hist_seq++;
 	touch_last_rec_x = x;
 	touch_last_rec_y = y;
 	touch_last_rec_ms = now;
@@ -409,6 +413,7 @@ static void touch_input_cb(struct input_event *evt, void *user_data)
 	if (publish) {
 		tft_ui_set_touch_sample(x, y, down);
 		touch_ui_dirty = true;
+		web_server_notify_touch();
 	}
 }
 
@@ -544,7 +549,7 @@ static void refresh_ipv4_state(struct net_if *iface)
 		k_mutex_unlock(&state_lock);
 
 		net_state_dirty = true;
-		printk("[NET] IPv4=%s GW=%s (http://%s/)\n", ip_str, gw_str, ip_str);
+		printk("[NET] IPv4=%s GW=%s (https://%s/)\n", ip_str, gw_str, ip_str);
 	}
 }
 
@@ -627,6 +632,7 @@ void app_get_status_snapshot(struct app_status_snapshot *out)
 	out->touch_y = touch_y_cur;
 	out->touch_count = touch_total_count;
 	out->touch_hist_len = touch_hist_count;
+	out->touch_hist_seq = touch_hist_seq;
 
 	size_t oldest = (touch_hist_count == TOUCH_HISTORY_MAX) ? touch_hist_head : 0U;
 
@@ -876,7 +882,7 @@ int main(void)
 	int64_t next_refresh_ms = k_uptime_get() + 500;
 	int64_t next_mbox_ms = k_uptime_get() + 1000;
 	int64_t next_telem_ms = k_uptime_get() + 1000;
-	int64_t next_ui_ms = k_uptime_get() + 150;
+	int64_t next_ui_ms = k_uptime_get() + UI_REFRESH_MS;
 	int64_t next_led_ms = k_uptime_get() + 80;
 
 	while (1) {
@@ -961,7 +967,7 @@ int main(void)
 			net_state_dirty = false;
 			ui_text_dirty = false;
 			touch_ui_dirty = false;
-			next_ui_ms = now + 150;
+			next_ui_ms = now + UI_REFRESH_MS;
 			app_get_status_snapshot(&ui_snap);
 			tft_ui_refresh(&ui_snap);
 		} else if (now >= next_led_ms) {

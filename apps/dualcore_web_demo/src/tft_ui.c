@@ -18,6 +18,7 @@
 
 #define TFT_TAB_COUNT 4U
 #define BT_UI_ROWS    3U
+#define OLED_REFRESH_MS 150
 
 /* FFT plot geometry (pixels, relative to the plot box content area) */
 #define FFT_PLOT_X0    26
@@ -30,6 +31,8 @@
 #define FFT_BOX_W      212
 #define FFT_XLBL_Y     142
 #define FFT_XLBL_W     24
+/* Bars are invalidated in groups to stay well below LVGL's invalid-area limit */
+#define FFT_BAR_GROUP  4U
 
 static lv_display_t *g_tft_disp;
 static lv_display_t *g_oled_disp;
@@ -59,7 +62,9 @@ static lv_obj_t *sys_msg_lbl;
 /* Tab 1: FFT Spectrum + Recorder */
 static lv_obj_t *fft_peak_lbl;
 static lv_obj_t *fft_info_lbl;
-static lv_obj_t *fft_bars[FFT_NUM_BINS];
+static lv_obj_t *fft_bars; /* one object draws all bars */
+static int32_t fft_bar_h[FFT_NUM_BINS];
+static uint32_t fft_bar_col[FFT_NUM_BINS];
 static lv_obj_t *fft_rec_btn_lbl;
 
 /* Tab 2: Audio Controls */
@@ -453,6 +458,84 @@ static void build_fft_axes(lv_obj_t *box)
 	}
 }
 
+/**
+ * @brief Draw callback of the FFT bar layer.
+ *
+ * @param e LVGL draw event.
+ */
+static void on_fft_bars_draw(lv_event_t *e)
+{
+	lv_layer_t *layer = lv_event_get_layer(e);
+	lv_draw_rect_dsc_t dsc;
+	lv_area_t obj_area;
+	size_t i;
+
+	lv_obj_get_coords(lv_event_get_target_obj(e), &obj_area);
+	lv_draw_rect_dsc_init(&dsc);
+	dsc.radius = 1;
+
+	for (i = 0U; i < FFT_NUM_BINS; i++) {
+		lv_area_t a;
+
+		a.x1 = obj_area.x1 + (int32_t)(i * FFT_BAR_PITCH);
+		a.x2 = a.x1 + FFT_BAR_W - 1;
+		a.y2 = obj_area.y1 + FFT_PLOT_H - 1;
+		a.y1 = a.y2 - fft_bar_h[i] + 1;
+		dsc.bg_color = lv_color_hex(fft_bar_col[i]);
+		lv_draw_rect(layer, &dsc, &a);
+	}
+}
+
+/**
+ * @brief Update the FFT bars, redrawing only the strips that changed.
+ *
+ * @param bins Magnitudes (0..100), FFT_NUM_BINS entries.
+ */
+static void refresh_fft_bars(const uint8_t *bins)
+{
+	lv_area_t obj_area;
+	lv_area_t dirty = { 0 };
+	bool any = false;
+	size_t i;
+
+	lv_obj_get_coords(fft_bars, &obj_area);
+
+	for (i = 0U; i < FFT_NUM_BINS; i++) {
+		int32_t mag = CLAMP((int32_t)bins[i], 0, 100);
+		int32_t bh = MAX(2, (mag * FFT_PLOT_H) / 100);
+		uint32_t col = (mag > 75) ? UI_COL_BAD : ((mag > 45) ? UI_COL_WARN : UI_COL_ACCENT);
+
+		if (bh != fft_bar_h[i] || col != fft_bar_col[i]) {
+			/* Same color: only the strip between old and new top (plus the
+			 * rounded corner) changes. New color: the whole bar.
+			 */
+			int32_t tall = MAX(bh, fft_bar_h[i]);
+			int32_t keep = (col == fft_bar_col[i]) ? MIN(bh, fft_bar_h[i]) - 1 : 0;
+			lv_area_t a = {
+				.x1 = obj_area.x1 + (int32_t)(i * FFT_BAR_PITCH),
+				.x2 = obj_area.x1 + (int32_t)(i * FFT_BAR_PITCH) + FFT_BAR_W - 1,
+				.y1 = obj_area.y1 + FFT_PLOT_H - tall,
+				.y2 = obj_area.y1 + FFT_PLOT_H - 1 - MAX(keep, 0),
+			};
+
+			if (!any) {
+				dirty = a;
+				any = true;
+			} else {
+				dirty.x2 = a.x2;
+				dirty.y1 = MIN(dirty.y1, a.y1);
+				dirty.y2 = MAX(dirty.y2, a.y2);
+			}
+			fft_bar_h[i] = bh;
+			fft_bar_col[i] = col;
+		}
+		if ((i % FFT_BAR_GROUP) == FFT_BAR_GROUP - 1U && any) {
+			lv_obj_invalidate_area(fft_bars, &dirty);
+			any = false;
+		}
+	}
+}
+
 static void build_fft_tab(lv_obj_t *p)
 {
 	lv_obj_t *box;
@@ -474,16 +557,16 @@ static void build_fft_tab(lv_obj_t *p)
 	build_fft_axes(box);
 
 	for (i = 0U; i < FFT_NUM_BINS; i++) {
-		lv_obj_t *bar = lv_obj_create(box);
-
-		lv_obj_set_pos(bar, FFT_PLOT_X0 + (int32_t)(i * FFT_BAR_PITCH), FFT_PLOT_BOT - 2);
-		lv_obj_set_size(bar, FFT_BAR_W, 2);
-		lv_obj_set_style_bg_color(bar, lv_color_hex(UI_COL_ACCENT), 0);
-		lv_obj_set_style_border_width(bar, 0, 0);
-		lv_obj_set_style_radius(bar, 1, 0);
-		lv_obj_set_scrollable(bar, false);
-		fft_bars[i] = bar;
+		fft_bar_h[i] = 2;
+		fft_bar_col[i] = UI_COL_ACCENT;
 	}
+	fft_bars = lv_obj_create(box);
+	lv_obj_remove_style_all(fft_bars);
+	lv_obj_set_pos(fft_bars, FFT_PLOT_X0, FFT_PLOT_TOP);
+	lv_obj_set_size(fft_bars, FFT_PLOT_W, FFT_PLOT_H);
+	lv_obj_set_clickable(fft_bars, false);
+	lv_obj_set_scrollable(fft_bars, false);
+	lv_obj_add_event_cb(fft_bars, on_fft_bars_draw, LV_EVENT_DRAW_MAIN, NULL);
 
 	(void)make_btn(p, 0, 204, 68, 36, UI_COL_BTN_DNG, "REC", on_fft_rec_click, NULL, &fft_rec_btn_lbl);
 	(void)make_btn(p, 73, 204, 68, 36, UI_COL_BTN, "STOP", on_fft_stop_click, NULL, NULL);
@@ -706,8 +789,6 @@ static void refresh_tft(const struct app_status_snapshot *s)
 	static bool prev_dot_shown;
 	static int8_t prev_link = -1;
 	static int8_t prev_ping = -1;
-	static int32_t prev_bh[FFT_NUM_BINS];
-	static uint32_t prev_col[FFT_NUM_BINS];
 
 	snprintf(buf, sizeof(buf), "S31 | C:%u.%u%% %uFPS",
 		 s->cpu0_load_pct / 10U, s->cpu0_load_pct % 10U, s->fps);
@@ -804,22 +885,7 @@ static void refresh_tft(const struct app_status_snapshot *s)
 		label_set_if_changed(fft_info_lbl, buf);
 		label_set_if_changed(fft_rec_btn_lbl, s->audio_recording ? "REC*" : "REC");
 
-		for (i = 0U; i < FFT_NUM_BINS; i++) {
-			int32_t mag = CLAMP((int32_t)s->fft_bins[i], 0, 100);
-			int32_t bh = MAX(2, (mag * FFT_PLOT_H) / 100);
-			uint32_t col = (mag > 75) ? UI_COL_BAD : ((mag > 45) ? UI_COL_WARN : UI_COL_ACCENT);
-
-			if (bh != prev_bh[i]) {
-				lv_obj_set_pos(fft_bars[i], FFT_PLOT_X0 + (int32_t)(i * FFT_BAR_PITCH),
-					       FFT_PLOT_BOT - bh);
-				lv_obj_set_height(fft_bars[i], bh);
-				prev_bh[i] = bh;
-			}
-			if (col != prev_col[i]) {
-				lv_obj_set_style_bg_color(fft_bars[i], lv_color_hex(col), 0);
-				prev_col[i] = col;
-			}
-		}
+		refresh_fft_bars(s->fft_bins);
 	} else if (g_active_tab == 2U) {
 		snprintf(buf, sizeof(buf), "Audio:%s%s  Err:%u/%u",
 			 !s->audio_ready ? "NO_HW" :
@@ -890,7 +956,14 @@ static void refresh_tft(const struct app_status_snapshot *s)
 static void refresh_oled(const struct app_status_snapshot *s)
 {
 	char line[OLED_LINE_MAX_LEN];
+	static int64_t next_ms;
 	size_t i;
+
+	/* Each change is a full-frame I2C transfer: keep the OLED slower than the TFT. */
+	if (k_uptime_get() < next_ms) {
+		return;
+	}
+	next_ms = k_uptime_get() + OLED_REFRESH_MS;
 
 	if (s->oled_custom_mode) {
 		for (i = 0U; i < OLED_MAX_LINES; i++) {

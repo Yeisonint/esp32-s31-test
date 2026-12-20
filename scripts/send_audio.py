@@ -14,6 +14,7 @@ import argparse
 import http.client
 import json
 import shutil
+import ssl
 import subprocess
 import sys
 import time
@@ -106,8 +107,13 @@ def decode(args):
     return pcm
 
 
+# The board certificate is self-signed.
+TLS = ssl._create_unverified_context()
+_conn = None
+
+
 def http_request(host, method, path, body=None):
-    """Perform one HTTP request on a fresh connection, retrying once on failure.
+    """Perform one HTTPS request on the persistent connection, retrying once on failure.
 
     :param host: Board host, optionally ``host:port``.
     :param method: HTTP method.
@@ -115,25 +121,28 @@ def http_request(host, method, path, body=None):
     :param body: Optional request body bytes.
     :return: Response body bytes.
     """
+    global _conn
     last = None
     for _ in range(2):
-        conn = http.client.HTTPConnection(host, timeout=HTTP_TIMEOUT)
+        # One persistent connection: a TLS handshake per chunk would break streaming.
+        if _conn is None:
+            _conn = http.client.HTTPSConnection(host, timeout=HTTP_TIMEOUT, context=TLS)
         try:
-            headers = {"Connection": "close"}
+            headers = {}
             if body is not None:
                 headers["Content-Type"] = "application/octet-stream"
                 headers["Content-Length"] = str(len(body))
-            conn.request(method, path, body=body, headers=headers)
-            resp = conn.getresponse()
+            _conn.request(method, path, body=body, headers=headers)
+            resp = _conn.getresponse()
             data = resp.read()
             if resp.status >= 400:
                 raise OSError("HTTP %d %s" % (resp.status, resp.reason))
             return data
         except (OSError, http.client.HTTPException) as exc:
             last = exc
+            _conn.close()
+            _conn = None
             time.sleep(0.3)
-        finally:
-            conn.close()
     fail("request %s %s failed: %s" % (method, path.split("?")[0], last))
 
 

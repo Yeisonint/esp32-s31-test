@@ -4,13 +4,13 @@
  */
 
 #include "web_server.h"
+#include "web_internal.h"
 #include "app_state.h"
 #include "audio_dsp.h"
 #include "bt_audio.h"
 #include "docs_bundle.h"
 #include "led_ctrl.h"
 
-#include <ctype.h>
 #include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -19,18 +19,18 @@
 #include <sys/time.h>
 
 #include <zephyr/kernel.h>
+#include <zephyr/net/http/server.h>
+#include <zephyr/net/http/service.h>
 #include <zephyr/net/socket.h>
+#include <zephyr/net/tls_credentials.h>
 #include <zephyr/sys/printk.h>
 #include <zephyr/sys/util.h>
 
-#define HTTP_PORT        80
-#define WEB_STACK_SIZE   6144
-#define WEB_PRIORITY     6
-#define RECV_BUF_SIZE    2048
 #define JSON_BUF_SIZE    8192
-#define PCM_CHUNK_BYTES  4096
-
-K_SEM_DEFINE(web_start_sem, 0, 1);
+#define PCM_CHUNK_BYTES  2048
+#define WEB_BODY_MAX     512
+#define WEB_SEND_TIMEOUT_S 5
+#define WEB_TLS_TAG      1
 
 /* Gzip-compressed portal page, generated at build time from web/index.html. */
 static const uint8_t index_html_gz[] = {
@@ -39,25 +39,38 @@ static const uint8_t index_html_gz[] = {
 
 static char index_etag[16];
 
-static char __attribute__((section(".ext_ram.bss"))) req_buf[RECV_BUF_SIZE];
+/* Self-signed server certificate and key, generated at build time (scripts/gen_tls_cert.sh). */
+static const uint8_t tls_cert[] = {
+#include "web/tls_cert.der.inc"
+};
+static const uint8_t tls_key[] = {
+#include "web/tls_key.der.inc"
+};
+
 static char __attribute__((section(".ext_ram.bss"))) json_buf[JSON_BUF_SIZE];
 static uint8_t __attribute__((section(".ext_ram.bss"))) pcm_rx_buf[PCM_CHUNK_BYTES];
 
-static int send_all(int sock, const void *buf, size_t len)
-{
-	const uint8_t *p = (const uint8_t *)buf;
-	size_t off = 0;
+/* State of the request a route is currently serving (one client per route at a time). */
+struct web_req {
+	struct pcm_ingest_state pcm;
+	bool started;
+	uint16_t body_len;
+	char body[WEB_BODY_MAX];
+};
 
-	while (off < len) {
-		ssize_t sent = zsock_send(sock, p + off, len - off, 0);
+struct web_route;
 
-		if (sent <= 0) {
-			return -1;
-		}
-		off += (size_t)sent;
-	}
-	return 0;
-}
+typedef void (*web_handler_t)(struct http_client_ctx *client, const struct web_route *route,
+			      const struct http_request_ctx *req_ctx, bool final,
+			      struct http_response_ctx *rsp);
+
+struct web_route {
+	struct http_resource_detail_dynamic detail;
+	enum http_method method;
+	const char *path;
+	web_handler_t handler;
+	struct web_req *req;
+};
 
 /**
  * @brief Escape special JSON characters in source string.
@@ -66,7 +79,7 @@ static int send_all(int sock, const void *buf, size_t len)
  * @param src Source string pointer.
  * @return Number of characters written.
  */
-static size_t json_escape(char *dst, size_t dst_len, const char *src)
+size_t web_json_escape(char *dst, size_t dst_len, const char *src)
 {
 	size_t j = 0;
 
@@ -93,53 +106,6 @@ static size_t json_escape(char *dst, size_t dst_len, const char *src)
 }
 
 /**
- * @brief Send HTTP response header and optional body with an explicit Cache-Control value.
- * @param sock Socket descriptor.
- * @param status HTTP status line string.
- * @param ctype Content-Type header string.
- * @param extra_hdr Optional additional headers.
- * @param cache_ctl Cache-Control value, or NULL for "no-store".
- * @param body Response body buffer.
- * @param body_len Response body length.
- */
-static void send_http_response_cc(int sock, const char *status, const char *ctype,
-				  const char *extra_hdr, const char *cache_ctl,
-				  const void *body, size_t body_len)
-{
-	char hdr[320];
-	int hlen = snprintf(hdr, sizeof(hdr),
-			    "HTTP/1.1 %s\r\n"
-			    "Content-Type: %s\r\n"
-			    "Content-Length: %u\r\n"
-			    "%s"
-			    "Cache-Control: %s\r\n"
-			    "Connection: close\r\n\r\n",
-			    status, ctype, (unsigned int)body_len,
-			    extra_hdr ? extra_hdr : "",
-			    cache_ctl ? cache_ctl : "no-store");
-
-	if (hlen > 0 && hlen < (int)sizeof(hdr) &&
-	    send_all(sock, hdr, (size_t)hlen) == 0 && body_len > 0U && body != NULL) {
-		(void)send_all(sock, body, body_len);
-	}
-}
-
-/**
- * @brief Send HTTP response header and optional body over socket (Cache-Control: no-store).
- * @param sock Socket descriptor.
- * @param status HTTP status line string.
- * @param ctype Content-Type header string.
- * @param extra_hdr Optional additional headers.
- * @param body Response body buffer.
- * @param body_len Response body length.
- */
-static void send_http_response(int sock, const char *status, const char *ctype,
-			       const char *extra_hdr, const void *body, size_t body_len)
-{
-	send_http_response_cc(sock, status, ctype, extra_hdr, NULL, body, body_len);
-}
-
-/**
  * @brief Compute the FNV-1a 32-bit ETag of the embedded gzip page.
  */
 static void index_etag_init(void)
@@ -151,39 +117,6 @@ static void index_etag_init(void)
 		h *= 16777619U;
 	}
 	snprintf(index_etag, sizeof(index_etag), "\"%08x\"", (unsigned int)h);
-}
-
-/**
- * @brief Check whether the request carries an If-None-Match header matching the page ETag.
- * @param hdrs Request header block (NUL-terminated up to the header end).
- * @param hdr_len Header block length in bytes.
- * @return True when the client copy is current.
- */
-static bool request_etag_matches(const char *hdrs, int hdr_len)
-{
-	const char *p = hdrs;
-	const char *end = hdrs + hdr_len;
-
-	while (p < end) {
-		const char *eol = memchr(p, '\n', (size_t)(end - p));
-		size_t len = (eol != NULL) ? (size_t)(eol - p) : (size_t)(end - p);
-
-		if (len > 14U && strncasecmp(p, "If-None-Match:", 14) == 0) {
-			size_t tag_len = strlen(index_etag);
-
-			for (size_t i = 14U; i + tag_len <= len; i++) {
-				if (memcmp(p + i, index_etag, tag_len) == 0) {
-					return true;
-				}
-			}
-			return false;
-		}
-		if (eol == NULL) {
-			break;
-		}
-		p = eol + 1;
-	}
-	return false;
 }
 
 static int hex_nibble(char c)
@@ -260,13 +193,13 @@ static bool param_get(const char *params, const char *key, char *out, size_t out
 	return false;
 }
 
-/**
- * @brief Handle system status JSON API request (/api/status).
- * @param sock Socket descriptor.
- */
 static struct app_status_snapshot __attribute__((section(".ext_ram.bss"))) ws_snap;
 
-static void handle_status_json(int sock)
+/**
+ * @brief Render the full system status (/api/status) into json_buf.
+ * @return JSON length in bytes, or -ENOMEM when it does not fit.
+ */
+static int build_status_json(void)
 {
 	char esc_tft[TFT_MSG_MAX_LEN * 2U];
 	char esc_song[SONG_NAME_MAX_LEN * 2U];
@@ -275,9 +208,9 @@ static void handle_status_json(int sock)
 	size_t i;
 
 	app_get_status_snapshot(&ws_snap);
-	json_escape(esc_tft, sizeof(esc_tft), ws_snap.tft_msg);
-	json_escape(esc_song, sizeof(esc_song), ws_snap.song_name);
-	json_escape(esc_bt_name, sizeof(esc_bt_name), ws_snap.bt_conn_name);
+	web_json_escape(esc_tft, sizeof(esc_tft), ws_snap.tft_msg);
+	web_json_escape(esc_song, sizeof(esc_song), ws_snap.song_name);
+	web_json_escape(esc_bt_name, sizeof(esc_bt_name), ws_snap.bt_conn_name);
 
 	off = snprintf(
 		json_buf, sizeof(json_buf),
@@ -358,7 +291,7 @@ static void handle_status_json(int sock)
 		const struct bt_dev_info *d = &ws_snap.bt_devs[i];
 		char esc_dev[64];
 
-		json_escape(esc_dev, sizeof(esc_dev), d->name);
+		web_json_escape(esc_dev, sizeof(esc_dev), d->name);
 		off += snprintf(json_buf + off, sizeof(json_buf) - (size_t)off,
 				"%s{\"mac\":\"%s\",\"name\":\"%s\",\"rssi\":%d,\"classic\":%s,\"type\":%u}",
 				(i == 0U) ? "" : ",",
@@ -381,10 +314,9 @@ static void handle_status_json(int sock)
 
 	if (off > 0 && (size_t)off < sizeof(json_buf) - 4U) {
 		off += snprintf(json_buf + off, sizeof(json_buf) - (size_t)off, "]}");
-		send_http_response(sock, "200 OK", "application/json", NULL, json_buf, (size_t)off);
-	} else {
-		send_http_response(sock, "500 Internal Server Error", "text/plain", NULL, "json overflow", 13U);
+		return off;
 	}
+	return -ENOMEM;
 }
 
 static void put_le16(uint8_t *dst, uint16_t v)
@@ -401,60 +333,11 @@ static void put_le32(uint8_t *dst, uint32_t v)
 	dst[3] = (uint8_t)((v >> 24) & 0xFFU);
 }
 
-/**
- * @brief Stream recorded PSRAM mic audio as a 48 kHz mono 16-bit WAV file.
- * @param sock Client socket descriptor.
- */
-static void handle_wav_download(int sock)
+void web_pcm_ingest(struct pcm_ingest_state *st, uint8_t *buf, size_t len)
 {
-	size_t sample_count = 0U;
-	const int16_t *pcm = audio_get_recording_pcm(&sample_count);
-	uint32_t data_bytes = (uint32_t)(sample_count * sizeof(int16_t));
-	uint8_t wav_hdr[44];
-	char http_hdr[256];
-	int hlen;
+	size_t pairs;
 
-	memcpy(&wav_hdr[0], "RIFF", 4U);
-	put_le32(&wav_hdr[4], 36U + data_bytes);
-	memcpy(&wav_hdr[8], "WAVE", 4U);
-	memcpy(&wav_hdr[12], "fmt ", 4U);
-	put_le32(&wav_hdr[16], 16U);
-	put_le16(&wav_hdr[20], 1U);
-	put_le16(&wav_hdr[22], 1U);
-	put_le32(&wav_hdr[24], AUDIO_SAMPLE_RATE_HZ);
-	put_le32(&wav_hdr[28], AUDIO_SAMPLE_RATE_HZ * 2U);
-	put_le16(&wav_hdr[32], 2U);
-	put_le16(&wav_hdr[34], 16U);
-	memcpy(&wav_hdr[36], "data", 4U);
-	put_le32(&wav_hdr[40], data_bytes);
-
-	hlen = snprintf(http_hdr, sizeof(http_hdr),
-			"HTTP/1.1 200 OK\r\n"
-			"Content-Type: audio/wav\r\n"
-			"Content-Disposition: attachment; filename=\"esp32s31_rec.wav\"\r\n"
-			"Content-Length: %u\r\n"
-			"Cache-Control: no-store\r\n"
-			"Connection: close\r\n\r\n",
-			(unsigned int)(44U + data_bytes));
-
-	if (hlen > 0 && send_all(sock, http_hdr, (size_t)hlen) == 0 &&
-	    send_all(sock, wav_hdr, sizeof(wav_hdr)) == 0 && data_bytes > 0U && pcm != NULL) {
-		(void)send_all(sock, pcm, data_bytes);
-	}
-}
-
-struct pcm_ingest_state {
-	uint8_t carry;
-	bool has_carry;
-	bool is_stream;
-};
-
-static void ingest_pcm_bytes(struct pcm_ingest_state *st, const uint8_t *buf, int len)
-{
-	int off = 0;
-	int pairs;
-
-	if (len <= 0) {
+	if (len == 0U) {
 		return;
 	}
 	if (st->has_carry) {
@@ -466,59 +349,48 @@ static void ingest_pcm_bytes(struct pcm_ingest_state *st, const uint8_t *buf, in
 			(void)audio_song_append(&s, 1U);
 		}
 		st->has_carry = false;
-		off = 1;
+		len--;
+		/* keep the int16 access below aligned */
+		memmove(buf, buf + 1, len);
 	}
 
-	pairs = (len - off) / 2;
-	if (pairs > 0) {
-		const int16_t *samples = (const int16_t *)(buf + off);
-
+	pairs = len / 2U;
+	if (pairs > 0U) {
 		if (st->is_stream) {
-			(void)audio_stream_push(samples, (size_t)pairs);
+			(void)audio_stream_push((const int16_t *)buf, pairs);
 		} else {
-			(void)audio_song_append(samples, (size_t)pairs);
+			(void)audio_song_append((const int16_t *)buf, pairs);
 		}
-		off += pairs * 2;
 	}
-	if (off < len) {
-		st->carry = buf[off];
+	if ((len & 1U) != 0U) {
+		st->carry = buf[len - 1U];
 		st->has_carry = true;
 	}
 }
 
 /**
- * @brief Consume streamed raw 48 kHz mono int16 PCM payload directly from socket.
- * @param sock Connected socket descriptor.
- * @param initial Initial body bytes already buffered in req_buf.
- * @param initial_len Number of initial body bytes available.
- * @param total_len Expected total Content-Length in bytes.
- * @param is_stream True for live HTTP stream ring, false for PSRAM song upload.
+ * @brief Ingest a received body fragment of any size and alignment.
+ * @param st Carry state.
+ * @param data Fragment bytes inside the HTTP client buffer.
+ * @param len Fragment length.
  */
-static void ingest_pcm_body(int sock, const char *initial, int initial_len,
-			    int total_len, bool is_stream)
+static void ingest_pcm_body(struct pcm_ingest_state *st, const uint8_t *data, size_t len)
 {
-	int remaining = total_len - initial_len;
-	struct pcm_ingest_state st = { .is_stream = is_stream };
+	while (len > 0U) {
+		size_t n = MIN(len, sizeof(pcm_rx_buf));
 
-	if (initial_len > 0) {
-		int take = MIN(initial_len, total_len);
-
-		ingest_pcm_bytes(&st, (const uint8_t *)initial, take);
-		remaining = total_len - take;
-	}
-
-	while (remaining > 0) {
-		size_t want = MIN((size_t)remaining, sizeof(pcm_rx_buf));
-		ssize_t n = zsock_recv(sock, pcm_rx_buf, want, 0);
-
-		if (n <= 0) {
-			break;
-		}
-		ingest_pcm_bytes(&st, pcm_rx_buf, (int)n);
-		remaining -= (int)n;
+		/* int16 access below needs an aligned source */
+		memcpy(pcm_rx_buf, data, n);
+		web_pcm_ingest(st, pcm_rx_buf, n);
+		data += n;
+		len -= n;
 	}
 }
 
+/**
+ * @brief Apply an audio transport/mixer command.
+ * @param params URL-encoded key=value list.
+ */
 static void handle_audio_control(const char *params)
 {
 	char val[32];
@@ -561,6 +433,10 @@ static void handle_audio_control(const char *params)
 	}
 }
 
+/**
+ * @brief Apply a WS2812 command.
+ * @param params URL-encoded key=value list.
+ */
 static void handle_led_control(const char *params)
 {
 	struct led_ctrl_status cur;
@@ -603,273 +479,474 @@ static void handle_led_control(const char *params)
 }
 
 /**
- * @brief Handle incoming HTTP client request and dispatch route.
- * @param client_sock Connected client socket descriptor.
+ * @brief Apply one control command; shared by the POST routes and the WebSocket.
+ * @param path Request path without query.
+ * @param query Query string without '?', may be empty.
+ * @param body Request body, may be empty.
+ * @param[out] reply Plain-text reply.
+ * @return HTTP status code.
  */
-static void handle_client(int client_sock)
+int web_command(const char *path, const char *query, const char *body, const char **reply)
 {
-	int total = 0;
-	int hdr_end = -1;
-	int content_len = 0;
-	char method[8] = { 0 };
-	char path[256] = { 0 };
-	char *query = "";
-	const char *params;
-	const char *body;
-	bool is_song_or_stream = false;
+	const char *params = (query[0] != '\0') ? query : body;
 
-	while (total < (int)sizeof(req_buf) - 1) {
-		ssize_t n = zsock_recv(client_sock, req_buf + total,
-				       sizeof(req_buf) - 1U - (size_t)total, 0);
-
-		if (n <= 0) {
-			break;
-		}
-		total += (int)n;
-		req_buf[total] = '\0';
-
-		char *sep = strstr(req_buf, "\r\n\r\n");
-
-		if (sep != NULL) {
-			hdr_end = (int)(sep - req_buf) + 4;
-			const char *cl = req_buf;
-
-			while ((cl = strchr(cl, '\n')) != NULL && cl < sep) {
-				cl++;
-				if (strncasecmp(cl, "Content-Length:", 15) == 0) {
-					content_len = atoi(cl + 15);
-					if (content_len < 0) {
-						content_len = 0;
-					}
-					break;
-				}
-			}
-
-			if (content_len > 0) {
-				struct timeval body_to = { .tv_sec = 3, .tv_usec = 0 };
-
-				(void)zsock_setsockopt(client_sock, ZSOCK_SOL_SOCKET,
-						       ZSOCK_SO_RCVTIMEO, &body_to,
-						       sizeof(body_to));
-			}
-
-			if (sscanf(req_buf, "%7s %255s", method, path) == 2 &&
-			    (strncmp(path, "/api/audio/song", 15) == 0 ||
-			     strncmp(path, "/api/audio/stream", 17) == 0)) {
-				is_song_or_stream = true;
-				break;
-			}
-
-			int capped_len = MIN(content_len, (int)sizeof(req_buf) - 1 - hdr_end);
-
-			if (total >= hdr_end + capped_len) {
-				content_len = capped_len;
-				break;
-			}
-		}
-	}
-
-	if (hdr_end < 0) {
-		if (total > 0) {
-			send_http_response(client_sock, "400 Bad Request", "text/plain",
-					   NULL, "bad request", 11U);
-		}
-		return;
-	}
-
-	if (sscanf(req_buf, "%7s %255s", method, path) != 2) {
-		send_http_response(client_sock, "400 Bad Request", "text/plain",
-				   NULL, "bad request", 11U);
-		return;
-	}
-
-	char *qmark = strchr(path, '?');
-
-	if (qmark != NULL) {
-		*qmark = '\0';
-		query = qmark + 1;
-	}
-
-	body = req_buf + hdr_end;
-	if (!is_song_or_stream && (hdr_end + content_len) <= (int)sizeof(req_buf) - 1) {
-		req_buf[hdr_end + content_len] = '\0';
-	}
-	params = (query[0] != '\0') ? query : body;
-
-	if (strcmp(method, "GET") == 0 && strcmp(path, "/") == 0) {
-		char etag_hdr[64];
-
-		snprintf(etag_hdr, sizeof(etag_hdr), "ETag: %s\r\n", index_etag);
-		if (request_etag_matches(req_buf, hdr_end)) {
-			send_http_response_cc(client_sock, "304 Not Modified",
-					      "text/html; charset=utf-8", etag_hdr,
-					      "no-cache", NULL, 0U);
-		} else {
-			char gz_hdr[96];
-
-			snprintf(gz_hdr, sizeof(gz_hdr), "Content-Encoding: gzip\r\n%s", etag_hdr);
-			send_http_response_cc(client_sock, "200 OK", "text/html; charset=utf-8",
-					      gz_hdr, "no-cache", index_html_gz,
-					      sizeof(index_html_gz));
-		}
-	} else if (strcmp(method, "GET") == 0 &&
-		   (strcmp(path, "/docs") == 0 || strcmp(path, "/docs/") == 0)) {
-		send_http_response(client_sock, "200 OK", "text/html; charset=utf-8",
-				   "Content-Encoding: gzip\r\n",
-				   embedded_docs_html_gz, embedded_docs_html_gz_len);
-	} else if (strcmp(method, "GET") == 0 && strcmp(path, "/api/status") == 0) {
-		handle_status_json(client_sock);
-	} else if (strcmp(method, "GET") == 0 && strcmp(path, "/api/audio/recording.wav") == 0) {
-		handle_wav_download(client_sock);
-	} else if (strcmp(method, "POST") == 0 && strcmp(path, "/api/tft/text") == 0) {
+	*reply = "ok";
+	if (strcmp(path, "/api/tft/text") == 0) {
 		app_set_tft_message(body);
-		send_http_response(client_sock, "200 OK", "text/plain", NULL, "ok", 2U);
-	} else if (strcmp(method, "POST") == 0 && strcmp(path, "/api/oled/text") == 0) {
+	} else if (strcmp(path, "/api/oled/text") == 0) {
 		app_set_oled_text(body);
-		send_http_response(client_sock, "200 OK", "text/plain", NULL, "ok", 2U);
-	} else if (strcmp(method, "POST") == 0 && strcmp(path, "/api/oled/reset") == 0) {
+	} else if (strcmp(path, "/api/oled/reset") == 0) {
 		app_reset_oled();
-		send_http_response(client_sock, "200 OK", "text/plain", NULL, "ok", 2U);
-	} else if (strcmp(method, "POST") == 0 && strcmp(path, "/api/eth/ping") == 0) {
-		int rc = app_trigger_ping();
-
-		if (rc == 0) {
-			send_http_response(client_sock, "200 OK", "text/plain", NULL, "ping sent", 9U);
-		} else {
-			send_http_response(client_sock, "409 Conflict", "text/plain", NULL, "no gateway", 10U);
+	} else if (strcmp(path, "/api/eth/ping") == 0) {
+		if (app_trigger_ping() != 0) {
+			*reply = "no gateway";
+			return 409;
 		}
-	} else if (strcmp(method, "POST") == 0 && strcmp(path, "/api/audio/control") == 0) {
+		*reply = "ping sent";
+	} else if (strcmp(path, "/api/audio/control") == 0) {
 		handle_audio_control(params);
-		send_http_response(client_sock, "200 OK", "text/plain", NULL, "ok", 2U);
-	} else if (strcmp(method, "POST") == 0 && strcmp(path, "/api/audio/song") == 0) {
-		char mode[16] = "end";
-		char name[SONG_NAME_MAX_LEN] = "song.pcm";
-
-		(void)param_get(query, "mode", mode, sizeof(mode));
-		(void)param_get(query, "name", name, sizeof(name));
-		if (strcmp(mode, "begin") == 0 || (strcmp(mode, "append") != 0 && strcmp(mode, "end") != 0)) {
-			audio_song_begin(name);
-		}
-		if (content_len > 0) {
-			ingest_pcm_body(client_sock, body, total - hdr_end, content_len, false);
-		}
-		if (strcmp(mode, "end") == 0) {
-			audio_dsp_set_source(AUDIO_SRC_SONG);
-			audio_dsp_play();
-		}
-		send_http_response(client_sock, "200 OK", "text/plain", NULL, "ok", 2U);
-	} else if (strcmp(method, "POST") == 0 && strcmp(path, "/api/audio/stream") == 0) {
-		char ap[8] = "0";
-
-		if (content_len > 0) {
-			ingest_pcm_body(client_sock, body, total - hdr_end, content_len, true);
-		}
-		if (param_get(query, "autoplay", ap, sizeof(ap)) && atoi(ap) != 0) {
-			audio_dsp_set_source(AUDIO_SRC_STREAM);
-			audio_dsp_play();
-		}
-		send_http_response(client_sock, "200 OK", "text/plain", NULL, "ok", 2U);
-	} else if (strcmp(method, "POST") == 0 && strcmp(path, "/api/bt/scan") == 0) {
+	} else if (strcmp(path, "/api/bt/scan") == 0) {
 		int rc = bt_audio_start_scan();
 
-		if (rc == 0 || rc == -EALREADY) {
-			send_http_response(client_sock, "200 OK", "text/plain", NULL, "scanning", 8U);
-		} else {
-			send_http_response(client_sock, "409 Conflict", "text/plain", NULL, "bt not ready", 12U);
+		if (rc != 0 && rc != -EALREADY) {
+			*reply = "bt not ready";
+			return 409;
 		}
-	} else if (strcmp(method, "POST") == 0 && strcmp(path, "/api/bt/connect") == 0) {
+		*reply = "scanning";
+	} else if (strcmp(path, "/api/bt/connect") == 0) {
 		char mac[24] = "";
 		char tp[8] = "0";
-		int rc;
 
 		(void)param_get(params, "mac", mac, sizeof(mac));
 		(void)param_get(params, "type", tp, sizeof(tp));
-		rc = bt_audio_connect(mac, (uint8_t)atoi(tp));
-		if (rc == 0) {
-			send_http_response(client_sock, "200 OK", "text/plain", NULL, "connecting", 10U);
-		} else {
-			send_http_response(client_sock, "400 Bad Request", "text/plain", NULL, "bt connect err", 14U);
+		if (bt_audio_connect(mac, (uint8_t)atoi(tp)) != 0) {
+			*reply = "bt connect err";
+			return 400;
 		}
-	} else if (strcmp(method, "POST") == 0 && strcmp(path, "/api/bt/disconnect") == 0) {
+		*reply = "connecting";
+	} else if (strcmp(path, "/api/bt/disconnect") == 0) {
 		(void)bt_audio_disconnect();
-		send_http_response(client_sock, "200 OK", "text/plain", NULL, "ok", 2U);
-	} else if (strcmp(method, "POST") == 0 && strcmp(path, "/api/led/set") == 0) {
+	} else if (strcmp(path, "/api/led/set") == 0) {
 		handle_led_control(params);
-		send_http_response(client_sock, "200 OK", "text/plain", NULL, "ok", 2U);
 	} else {
-		send_http_response(client_sock, "404 Not Found", "text/plain", NULL, "not found", 9U);
+		*reply = "not found";
+		return 404;
+	}
+	return 200;
+}
+
+/**
+ * @brief Lower the HTTP server thread from its cooperative default so audio and UI can
+ *        preempt it, called from every callback that runs on that thread.
+ */
+void web_thread_prepare(void)
+{
+	if (k_thread_priority_get(k_current_get()) != WEB_PRIORITY) {
+		k_thread_priority_set(k_current_get(), WEB_PRIORITY);
 	}
 }
 
 /**
- * @brief Background HTTP server thread loop accepting browser requests on port 80.
- * @param p1 Thread parameter 1.
- * @param p2 Thread parameter 2.
- * @param p3 Thread parameter 3.
+ * @brief Fill a complete (final) response. Header storage is static: callbacks run on the
+ *        single HTTP server thread and the server sends before calling back again.
+ * @param rsp Response context.
+ * @param status HTTP status code.
+ * @param ctype Content-Type value.
+ * @param extra_name Optional extra header name, or NULL.
+ * @param extra_value Extra header value.
+ * @param body Body bytes, or NULL.
+ * @param len Body length.
  */
-static void web_server_thread(void *p1, void *p2, void *p3)
+static void set_reply(struct http_response_ctx *rsp, int status, const char *ctype,
+		      const char *extra_name, const char *extra_value,
+		      const void *body, size_t len)
 {
-	ARG_UNUSED(p1);
-	ARG_UNUSED(p2);
-	ARG_UNUSED(p3);
+	static struct http_header hdrs[4];
+	size_t n = 0U;
 
-	k_sem_take(&web_start_sem, K_FOREVER);
-
-	int listen_sock = zsock_socket(NET_AF_INET, NET_SOCK_STREAM, NET_IPPROTO_TCP);
-
-	if (listen_sock < 0) {
-		printk("[ERR] HTTP socket() failed: %d\n", errno);
-		return;
+	hdrs[n++] = (struct http_header){ .name = "Content-Type", .value = ctype };
+	hdrs[n++] = (struct http_header){ .name = "Cache-Control", .value = "no-store" };
+	if (extra_name != NULL) {
+		hdrs[n++] = (struct http_header){ .name = extra_name, .value = extra_value };
 	}
-
-	int opt = 1;
-	(void)zsock_setsockopt(listen_sock, ZSOCK_SOL_SOCKET, ZSOCK_SO_REUSEADDR, &opt, sizeof(opt));
-
-	struct net_sockaddr_in addr = {
-		.sin_family = NET_AF_INET,
-		.sin_port = net_htons(HTTP_PORT),
-	};
-
-	if (zsock_bind(listen_sock, (struct net_sockaddr *)&addr, sizeof(addr)) < 0) {
-		printk("[ERR] HTTP bind(:%d) failed: %d\n", HTTP_PORT, errno);
-		(void)zsock_close(listen_sock);
-		return;
-	}
-
-	if (zsock_listen(listen_sock, 8) < 0) {
-		printk("[ERR] HTTP listen() failed: %d\n", errno);
-		(void)zsock_close(listen_sock);
-		return;
-	}
-
-	printk("[WEB] HTTP server listening on port %d (/, /docs, /api/*)\n", HTTP_PORT);
-
-	while (1) {
-		struct net_sockaddr_in client_addr;
-		net_socklen_t client_len = sizeof(client_addr);
-		int client_sock = zsock_accept(listen_sock, (struct net_sockaddr *)&client_addr, &client_len);
-
-		if (client_sock < 0) {
-			k_sleep(K_MSEC(50));
-			continue;
-		}
-		struct timeval rcv_to = { .tv_sec = 0, .tv_usec = 500000 };
-		struct timeval snd_to = { .tv_sec = 5, .tv_usec = 0 };
-
-		(void)zsock_setsockopt(client_sock, ZSOCK_SOL_SOCKET, ZSOCK_SO_RCVTIMEO,
-				       &rcv_to, sizeof(rcv_to));
-		(void)zsock_setsockopt(client_sock, ZSOCK_SOL_SOCKET, ZSOCK_SO_SNDTIMEO,
-				       &snd_to, sizeof(snd_to));
-		handle_client(client_sock);
-		(void)zsock_close(client_sock);
-	}
+	rsp->status = (enum http_status)status;
+	rsp->headers = hdrs;
+	rsp->header_count = n;
+	rsp->body = body;
+	rsp->body_len = len;
+	rsp->final_chunk = true;
 }
 
-K_THREAD_DEFINE(dualcore_web_tid, WEB_STACK_SIZE, web_server_thread,
-		NULL, NULL, NULL, WEB_PRIORITY, 0, 0);
+/**
+ * @brief Fill a complete text/plain response.
+ * @param rsp Response context.
+ * @param status HTTP status code.
+ * @param text Null-terminated body.
+ */
+static void reply_text(struct http_response_ctx *rsp, int status, const char *text)
+{
+	set_reply(rsp, status, "text/plain", NULL, NULL, text, strlen(text));
+}
+
+/**
+ * @brief Return the query string of the current request ("" when absent).
+ * @param client HTTP client context.
+ * @return Query string without '?'.
+ */
+static const char *request_query(const struct http_client_ctx *client)
+{
+	const char *q = strchr((const char *)client->url_buffer, '?');
+
+	return (q != NULL) ? q + 1 : "";
+}
+
+/** @brief GET /: gzip portal page with ETag revalidation. */
+static void route_index(struct http_client_ctx *client, const struct web_route *route,
+			const struct http_request_ctx *req_ctx, bool final,
+			struct http_response_ctx *rsp)
+{
+	static struct http_header hdrs[4];
+	bool current = false;
+
+	ARG_UNUSED(client);
+	ARG_UNUSED(route);
+	ARG_UNUSED(final);
+
+	for (size_t i = 0; i < req_ctx->header_count; i++) {
+		if (strcasecmp(req_ctx->headers[i].name, "If-None-Match") == 0 &&
+		    strstr(req_ctx->headers[i].value, index_etag) != NULL) {
+			current = true;
+		}
+	}
+
+	hdrs[0] = (struct http_header){ .name = "Content-Type",
+					.value = "text/html; charset=utf-8" };
+	hdrs[1] = (struct http_header){ .name = "Cache-Control", .value = "no-cache" };
+	hdrs[2] = (struct http_header){ .name = "ETag", .value = index_etag };
+	hdrs[3] = (struct http_header){ .name = "Content-Encoding", .value = "gzip" };
+	rsp->status = current ? HTTP_304_NOT_MODIFIED : HTTP_200_OK;
+	rsp->headers = hdrs;
+	rsp->header_count = current ? 3U : 4U;
+	rsp->body = current ? NULL : index_html_gz;
+	rsp->body_len = current ? 0U : sizeof(index_html_gz);
+	rsp->final_chunk = true;
+}
+
+/** @brief GET /docs: embedded gzip documentation. */
+static void route_docs(struct http_client_ctx *client, const struct web_route *route,
+		       const struct http_request_ctx *req_ctx, bool final,
+		       struct http_response_ctx *rsp)
+{
+	ARG_UNUSED(client);
+	ARG_UNUSED(route);
+	ARG_UNUSED(req_ctx);
+	ARG_UNUSED(final);
+
+	set_reply(rsp, 200, "text/html; charset=utf-8", "Content-Encoding", "gzip",
+		  embedded_docs_html_gz, embedded_docs_html_gz_len);
+}
+
+/** @brief GET /api/status: JSON snapshot. */
+static void route_status(struct http_client_ctx *client, const struct web_route *route,
+			 const struct http_request_ctx *req_ctx, bool final,
+			 struct http_response_ctx *rsp)
+{
+	int len;
+
+	ARG_UNUSED(client);
+	ARG_UNUSED(route);
+	ARG_UNUSED(req_ctx);
+	ARG_UNUSED(final);
+
+	len = build_status_json();
+	if (len < 0) {
+		reply_text(rsp, 500, "json overflow");
+		return;
+	}
+	set_reply(rsp, 200, "application/json", NULL, NULL, json_buf, (size_t)len);
+}
+
+/** @brief GET /api/audio/recording.wav: header chunk, then the PSRAM recording. */
+static void route_wav(struct http_client_ctx *client, const struct web_route *route,
+		      const struct http_request_ctx *req_ctx, bool final,
+		      struct http_response_ctx *rsp)
+{
+	static uint8_t wav_hdr[44];
+	static const int16_t *pcm;
+	static size_t data_bytes;
+	size_t sample_count = 0U;
+
+	ARG_UNUSED(client);
+	ARG_UNUSED(req_ctx);
+	ARG_UNUSED(final);
+
+	if (route->req->started) {
+		rsp->body = (const uint8_t *)pcm;
+		rsp->body_len = data_bytes;
+		rsp->final_chunk = true;
+		return;
+	}
+
+	pcm = audio_get_recording_pcm(&sample_count);
+	data_bytes = (pcm != NULL) ? sample_count * sizeof(int16_t) : 0U;
+
+	memcpy(&wav_hdr[0], "RIFF", 4U);
+	put_le32(&wav_hdr[4], 36U + (uint32_t)data_bytes);
+	memcpy(&wav_hdr[8], "WAVE", 4U);
+	memcpy(&wav_hdr[12], "fmt ", 4U);
+	put_le32(&wav_hdr[16], 16U);
+	put_le16(&wav_hdr[20], 1U);
+	put_le16(&wav_hdr[22], 1U);
+	put_le32(&wav_hdr[24], AUDIO_SAMPLE_RATE_HZ);
+	put_le32(&wav_hdr[28], AUDIO_SAMPLE_RATE_HZ * 2U);
+	put_le16(&wav_hdr[32], 2U);
+	put_le16(&wav_hdr[34], 16U);
+	memcpy(&wav_hdr[36], "data", 4U);
+	put_le32(&wav_hdr[40], (uint32_t)data_bytes);
+
+	set_reply(rsp, 200, "audio/wav", "Content-Disposition",
+		  "attachment; filename=\"esp32s31_rec.wav\"", wav_hdr, sizeof(wav_hdr));
+	route->req->started = true;
+	rsp->final_chunk = (data_bytes == 0U);
+}
+
+/** @brief POST control routes: buffer the (small) body, then run web_command(). */
+static void route_command(struct http_client_ctx *client, const struct web_route *route,
+			  const struct http_request_ctx *req_ctx, bool final,
+			  struct http_response_ctx *rsp)
+{
+	struct web_req *req = route->req;
+	size_t n = MIN(req_ctx->data_len, sizeof(req->body) - 1U - req->body_len);
+	const char *reply;
+	int status;
+
+	memcpy(&req->body[req->body_len], req_ctx->data, n);
+	req->body_len += (uint16_t)n;
+	if (!final) {
+		return;
+	}
+	req->body[req->body_len] = '\0';
+	status = web_command(route->path, request_query(client), req->body, &reply);
+	reply_text(rsp, status, reply);
+}
+
+/** @brief POST /api/audio/song: streamed PCM upload into PSRAM. */
+static void route_song(struct http_client_ctx *client, const struct web_route *route,
+		       const struct http_request_ctx *req_ctx, bool final,
+		       struct http_response_ctx *rsp)
+{
+	struct web_req *req = route->req;
+	const char *query = request_query(client);
+	char mode[16] = "end";
+
+	(void)param_get(query, "mode", mode, sizeof(mode));
+	if (!req->started) {
+		char name[SONG_NAME_MAX_LEN] = "song.pcm";
+
+		(void)param_get(query, "name", name, sizeof(name));
+		if (strcmp(mode, "begin") == 0 ||
+		    (strcmp(mode, "append") != 0 && strcmp(mode, "end") != 0)) {
+			audio_song_begin(name);
+		}
+		req->started = true;
+		req->pcm = (struct pcm_ingest_state){ .is_stream = false };
+	}
+	ingest_pcm_body(&req->pcm, req_ctx->data, req_ctx->data_len);
+	if (!final) {
+		return;
+	}
+	if (strcmp(mode, "end") == 0) {
+		audio_dsp_set_source(AUDIO_SRC_SONG);
+		audio_dsp_play();
+	}
+	reply_text(rsp, 200, "ok");
+}
+
+/** @brief POST /api/audio/stream: live PCM into the playback ring. */
+static void route_stream(struct http_client_ctx *client, const struct web_route *route,
+			 const struct http_request_ctx *req_ctx, bool final,
+			 struct http_response_ctx *rsp)
+{
+	struct web_req *req = route->req;
+	char ap[8] = "0";
+
+	if (!req->started) {
+		req->started = true;
+		req->pcm = (struct pcm_ingest_state){ .is_stream = true };
+	}
+	ingest_pcm_body(&req->pcm, req_ctx->data, req_ctx->data_len);
+	if (!final) {
+		return;
+	}
+	if (param_get(request_query(client), "autoplay", ap, sizeof(ap)) && atoi(ap) != 0) {
+		audio_dsp_set_source(AUDIO_SRC_STREAM);
+		audio_dsp_play();
+	}
+	reply_text(rsp, 200, "ok");
+}
+
+/**
+ * @brief Common dynamic-resource callback for every route.
+ */
+static int web_dispatch(struct http_client_ctx *client, enum http_transaction_status status,
+			const struct http_request_ctx *request_ctx,
+			struct http_response_ctx *response_ctx, void *user_data)
+{
+	const struct web_route *route = user_data;
+	const struct timeval snd_to = { .tv_sec = WEB_SEND_TIMEOUT_S };
+	bool final = (status == HTTP_SERVER_REQUEST_DATA_FINAL);
+
+	if (status == HTTP_SERVER_TRANSACTION_ABORTED ||
+	    status == HTTP_SERVER_TRANSACTION_COMPLETE) {
+		route->req->started = false;
+		route->req->body_len = 0U;
+		return 0;
+	}
+
+	web_thread_prepare();
+	/* A client that stops reading must not hold the server thread forever. */
+	(void)zsock_setsockopt(client->fd, ZSOCK_SOL_SOCKET, ZSOCK_SO_SNDTIMEO,
+			       &snd_to, sizeof(snd_to));
+
+	if (client->method != route->method) {
+		if (final) {
+			reply_text(response_ctx, 404, "not found");
+		}
+		return 0;
+	}
+	route->handler(client, route, request_ctx, final, response_ctx);
+	return 0;
+}
+
+/** @brief Any request on :80: redirect to the same path over HTTPS. */
+static int redirect_cb(struct http_client_ctx *client, enum http_transaction_status status,
+		       const struct http_request_ctx *request_ctx,
+		       struct http_response_ctx *response_ctx, void *user_data)
+{
+	static char location[CONFIG_HTTP_SERVER_MAX_URL_LENGTH + 80];
+	static struct http_header hdr = { .name = "Location", .value = location };
+	const char *host = NULL;
+
+	ARG_UNUSED(user_data);
+	if (status != HTTP_SERVER_REQUEST_DATA_FINAL) {
+		return 0;
+	}
+	web_thread_prepare();
+
+	for (size_t i = 0; i < request_ctx->header_count; i++) {
+		if (strcasecmp(request_ctx->headers[i].name, "Host") == 0) {
+			host = request_ctx->headers[i].value;
+		}
+	}
+	if (host == NULL) {
+		response_ctx->status = HTTP_400_BAD_REQUEST;
+	} else {
+		/* drop an explicit port */
+		snprintf(location, sizeof(location), "https://%.*s%s", (int)MIN(strcspn(host, ":"), 64U),
+			 host, (const char *)client->url_buffer);
+		response_ctx->status = HTTP_307_TEMPORARY_REDIRECT;
+		response_ctx->headers = &hdr;
+		response_ctx->header_count = 1U;
+	}
+	response_ctx->final_chunk = true;
+	return 0;
+}
+
+static struct http_resource_detail_dynamic redirect_detail = {
+	.common = {
+		.type = HTTP_RESOURCE_TYPE_DYNAMIC,
+		.bitmask_of_supported_http_methods = BIT(HTTP_GET) | BIT(HTTP_POST),
+	},
+	.cb = redirect_cb,
+};
+
+/** @brief Create the HTTPS listening socket with the server-side TLS session cache enabled. */
+static int https_socket_create(const struct http_service_desc *svc, int af, int proto)
+{
+	const int cache = ZSOCK_TLS_SESSION_CACHE_ENABLED;
+	int fd = zsock_socket(af, NET_SOCK_STREAM, proto);
+
+	ARG_UNUSED(svc);
+	if (fd >= 0 && zsock_setsockopt(fd, ZSOCK_SOL_TLS, ZSOCK_TLS_SESSION_CACHE, &cache,
+					sizeof(cache)) < 0) {
+		printk("[WRN] TLS session cache not enabled: %d\n", errno);
+	}
+	return fd;
+}
+
+static const struct http_service_config https_config = {
+	.socket_create = https_socket_create,
+};
+
+static uint16_t https_port = 443;
+static uint16_t http_port = 80;
+static const sec_tag_t web_sec_tags[] = { WEB_TLS_TAG };
+
+/* "web_http" keeps its name: the resources and the linker section refer to it. */
+HTTPS_SERVICE_DEFINE(web_http, NULL, &https_port, CONFIG_HTTP_SERVER_MAX_CLIENTS, 8,
+		     NULL, NULL, &https_config, web_sec_tags, sizeof(web_sec_tags));
+HTTP_SERVICE_DEFINE_EMPTY(web_redirect, NULL, &http_port, 2, 4, NULL,
+			  &redirect_detail.common, NULL);
+HTTP_SERVER_REGISTER_HEADER_CAPTURE(web_if_none_match, "If-None-Match");
+HTTP_SERVER_REGISTER_HEADER_CAPTURE(web_host, "Host");
+
+#define WEB_ROUTE(_name, _method, _path, _handler)                                         \
+	static struct web_req __attribute__((section(".ext_ram.bss"))) _name##_req;        \
+	static struct web_route _name = {                                                  \
+		.detail = {                                                                \
+			.common = {                                                        \
+				.type = HTTP_RESOURCE_TYPE_DYNAMIC,                        \
+				.bitmask_of_supported_http_methods =                       \
+					BIT(HTTP_GET) | BIT(HTTP_POST),                    \
+			},                                                                 \
+			.cb = web_dispatch,                                                \
+			.user_data = &_name,                                               \
+		},                                                                         \
+		.method = _method,                                                         \
+		.path = _path,                                                             \
+		.handler = _handler,                                                       \
+		.req = &_name##_req,                                                       \
+	};                                                                                 \
+	HTTP_RESOURCE_DEFINE(_name##_res, web_http, _path, &_name.detail)
+
+WEB_ROUTE(r_index, HTTP_GET, "/", route_index);
+WEB_ROUTE(r_docs, HTTP_GET, "/docs", route_docs);
+WEB_ROUTE(r_docs_slash, HTTP_GET, "/docs/", route_docs);
+WEB_ROUTE(r_status, HTTP_GET, "/api/status", route_status);
+WEB_ROUTE(r_wav, HTTP_GET, "/api/audio/recording.wav", route_wav);
+WEB_ROUTE(r_tft, HTTP_POST, "/api/tft/text", route_command);
+WEB_ROUTE(r_oled, HTTP_POST, "/api/oled/text", route_command);
+WEB_ROUTE(r_oled_rst, HTTP_POST, "/api/oled/reset", route_command);
+WEB_ROUTE(r_ping, HTTP_POST, "/api/eth/ping", route_command);
+WEB_ROUTE(r_audio, HTTP_POST, "/api/audio/control", route_command);
+WEB_ROUTE(r_song, HTTP_POST, "/api/audio/song", route_song);
+WEB_ROUTE(r_stream, HTTP_POST, "/api/audio/stream", route_stream);
+WEB_ROUTE(r_bt_scan, HTTP_POST, "/api/bt/scan", route_command);
+WEB_ROUTE(r_bt_conn, HTTP_POST, "/api/bt/connect", route_command);
+WEB_ROUTE(r_bt_disc, HTTP_POST, "/api/bt/disconnect", route_command);
+WEB_ROUTE(r_led, HTTP_POST, "/api/led/set", route_command);
 
 void web_server_start(void)
 {
+	int rc;
+
 	index_etag_init();
-	k_sem_give(&web_start_sem);
+	web_ws_start();
+	rc = tls_credential_add(WEB_TLS_TAG, TLS_CREDENTIAL_PUBLIC_CERTIFICATE, tls_cert,
+				sizeof(tls_cert));
+	if (rc == 0) {
+		rc = tls_credential_add(WEB_TLS_TAG, TLS_CREDENTIAL_PRIVATE_KEY, tls_key,
+					sizeof(tls_key));
+	}
+	if (rc < 0) {
+		printk("[ERR] TLS credential add failed: %d\n", rc);
+		return;
+	}
+	rc = http_server_start();
+	if (rc < 0) {
+		printk("[ERR] HTTP server start failed: %d\n", rc);
+		return;
+	}
+	printk("[WEB] HTTPS on port %u (/, /docs, /api/*, /ws), port %u redirects\n", https_port,
+	       http_port);
 }

@@ -1299,6 +1299,17 @@ size_t audio_stream_push(const int16_t *samples, size_t count)
 	return n;
 }
 
+void audio_stream_limit(size_t max_samples)
+{
+	k_mutex_lock(&audio_lock, K_FOREVER);
+	size_t used = stream_avail_locked();
+
+	if (used > max_samples) {
+		stream_rd_idx = (stream_rd_idx + (used - max_samples)) % AUDIO_STREAM_RING_LEN;
+	}
+	k_mutex_unlock(&audio_lock);
+}
+
 const int16_t *audio_get_recording_pcm(size_t *sample_count)
 {
 	if (sample_count != NULL) {

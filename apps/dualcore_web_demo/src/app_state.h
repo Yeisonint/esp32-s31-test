@@ -114,6 +114,7 @@ struct app_status_snapshot {
 	uint32_t touch_count; /**< Total touch press count */
 	size_t touch_hist_len; /**< Number of stored touch events */
 	struct touch_event_rec touch_hist[TOUCH_HISTORY_MAX]; /**< Ring buffer of touch events */
+	uint32_t touch_hist_seq; /**< Total records ever appended to the history */
 
 	bool audio_ready; /**< True when ES8311 codec and I2S0 initialized cleanly */
 	bool audio_playing; /**< True while playback is active */

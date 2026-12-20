@@ -132,6 +132,12 @@ size_t audio_song_append(const int16_t *samples, size_t count);
 size_t audio_stream_push(const int16_t *samples, size_t count);
 
 /**
+ * @brief Drop the oldest stream samples beyond a limit (bounds live-audio latency).
+ * @param max_samples Samples to keep at most.
+ */
+void audio_stream_limit(size_t max_samples);
+
+/**
  * @brief Access recorded mono 48 kHz 16-bit PCM buffer in PSRAM for WAV export.
  * @param[out] sample_count Number of valid recorded samples.
  * @return Pointer to recorded int16 PCM buffer in PSRAM.
