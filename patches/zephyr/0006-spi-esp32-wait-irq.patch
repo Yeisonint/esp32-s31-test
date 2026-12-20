@@ -1,0 +1,123 @@
+drivers: spi: esp32: sleep while long DMA transfers are on the wire
+
+CONFIG_SPI_ESP32_WAIT_IRQ (default n) runs synchronous DMA transfers from the
+calling thread and waits for the transfer-done interrupt instead of polling in
+the SPI interrupt handler.
+
+--- a/drivers/spi/Kconfig.esp32
++++ b/drivers/spi/Kconfig.esp32
+@@ -19,6 +19,15 @@
+ 	help
+ 	  Enables interrupt support for ESP32 SPI driver.
+ 
++config SPI_ESP32_WAIT_IRQ
++	bool "Sleep while a long DMA transfer is on the wire"
++	depends on SPI_ESP32_INTERRUPT && !ESP32_SPI_TARGET
++	help
++	  Run synchronous DMA transfers from the calling thread and sleep
++	  until the transfer-done interrupt, instead of polling for it
++	  inside the SPI interrupt handler. This frees the CPU for the
++	  time a long transfer takes, at the cost of a context switch.
++
+ config SPI_ESP32_DMA_BUF_SIZE
+ 	int "DMA bounce buffer size"
+ 	default 512
+--- a/drivers/spi/spi_esp32_spim.h
++++ b/drivers/spi/spi_esp32_spim.h
+@@ -48,6 +48,10 @@
+ struct spi_esp32_data {
+ 	struct spi_context ctx;
+ 	spi_hal_context_t hal;
++#ifdef CONFIG_SPI_ESP32_WAIT_IRQ
++	struct k_sem done;
++	bool wait_irq; /* the current transfer may sleep */
++#endif
+ #ifdef SOC_GDMA_SUPPORTED
+ 	gdma_hal_context_t hal_gdma;
+ #else
+--- a/drivers/spi/spi_esp32_spim.c
++++ b/drivers/spi/spi_esp32_spim.c
+@@ -72,6 +72,11 @@
+ #define SPI_DMA_RX 0
+ #define SPI_DMA_TX 1
+ 
++#ifdef CONFIG_SPI_ESP32_WAIT_IRQ
++#define SPI_ESP32_WAIT_IRQ_MIN_BYTES  64
++#define SPI_ESP32_WAIT_IRQ_TIMEOUT_MS 200
++#endif
++
+ #if CONFIG_PM
+ static void spi_esp32_pm_policy_state_lock_get(const struct device *dev)
+ {
+@@ -355,7 +360,24 @@
+ 
+ 	/* send data */
+ 	spi_ll_master_select_cs(hal->hw, hal_dev->cs_pin_id);
++#ifdef CONFIG_SPI_ESP32_WAIT_IRQ
++	/* Short transfers finish before a context switch would pay off. */
++	bool sleep = data->wait_irq && len_bytes >= SPI_ESP32_WAIT_IRQ_MIN_BYTES;
++
++	if (sleep) {
++		spi_ll_clear_int_stat(hal->hw);
++		k_sem_reset(&data->done);
++	}
++#endif
+ 	spi_hal_user_start(hal);
++#ifdef CONFIG_SPI_ESP32_WAIT_IRQ
++	if (sleep) {
++		spi_ll_enable_int(hal->hw);
++		/* On timeout the loop below still waits for the hardware. */
++		(void)k_sem_take(&data->done, K_MSEC(SPI_ESP32_WAIT_IRQ_TIMEOUT_MS));
++		spi_ll_disable_int(hal->hw);
++	}
++#endif
+ 
+ 	while (!spi_hal_usr_is_done(hal)) {
+ 		/* nop */
+@@ -828,6 +850,15 @@
+ 	struct spi_esp32_data *data = dev->data;
+ 	int ret;
+ 
++#ifdef CONFIG_SPI_ESP32_WAIT_IRQ
++	if (data->wait_irq) {
++		/* Keep the raw status: the waiting thread still reads it. */
++		spi_ll_disable_int(cfg->spi);
++		k_sem_give(&data->done);
++		return;
++	}
++#endif
++
+ #ifdef CONFIG_ESP32_SPI_TARGET
+ 	if (data->target_mode) {
+ 		spi_esp32_target_transfer(dev);
+@@ -1004,6 +1035,9 @@
+ 		return err;
+ 	}
+ 
++#ifdef CONFIG_SPI_ESP32_WAIT_IRQ
++	k_sem_init(&data->done, 0, 1);
++#endif
+ 	spi_context_unlock_unconditionally(&data->ctx);
+ 
+ #if SPI_SLEEP_RETENTION_ENABLED
+@@ -1386,6 +1420,20 @@
+ 
+ 	spi_context_cs_control(&data->ctx, true);
+ 
++#ifdef CONFIG_SPI_ESP32_WAIT_IRQ
++	if (!asynchronous && cfg->dma_enabled) {
++		data->wait_irq = true;
++		do {
++			ret = spi_esp32_transfer(dev);
++		} while (ret == 0 && spi_esp32_transfer_ongoing(data));
++		spi_esp32_complete(dev, data, cfg->spi, ret);
++		data->wait_irq = false;
++		/* Consume the completion signalled just above. */
++		ret = spi_context_wait_for_completion(&data->ctx);
++		goto done;
++	}
++#endif
++
+ #ifdef CONFIG_SPI_ESP32_INTERRUPT
+ 	spi_ll_enable_int(cfg->spi);
+ 	spi_ll_set_int_stat(cfg->spi);
