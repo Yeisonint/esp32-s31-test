@@ -1,39 +1,26 @@
-# Agent roles and model tiers
+# Agent roles, models and quota
 
-Agent and skill definitions in `.agents/` are provider-neutral: they declare a `tier`, never a model.
-Each agent tool maps the tier to a similar model of its own provider. Only the Claude Code stubs in
-`.claude/` carry a concrete `model:` (derived from the tier).
+Every model call resends the whole conversation: cost = context size x number of calls. Keep both small.
 
-## Tiers
+| Task | Who |
+|---|---|
+| Trivial or already understood (question, config tweak, fix in 1-2 files) | main session, directly |
+| Noisy reading (many files, long logs) or mechanical edits | `Explore` subagent, returns only the conclusion |
+| Substantial code (several files, or a solution not known yet) | `implementer`, or the other provider, with a brief |
+| Review of non-trivial code | the provider that did not write it, one pass |
 
-| Tier | Role | Claude Code (Anthropic) | Codex (OpenAI) | Antigravity / Gemini CLI (Google) |
-|---|---|---|---|---|
-| large | lead (main session) | Opus | current flagship GPT model, high reasoning | current Gemini Pro, high thinking |
-| medium | `implementer` | Sonnet (`model: sonnet`) | current GPT-Codex model | current Gemini Pro, default thinking |
-| small | `Explore` | Haiku (`model: haiku`) | current `mini` model | current Gemini Flash |
+| Tier | Claude | Antigravity (always medium) | Use |
+|---|---|---|---|
+| small | `haiku` | Helium | search, mechanical edits |
+| medium | `sonnet` | Neon | code, reviews |
+| large | `opus` | Carbon | planning, hard bugs |
 
-Other providers: pick the closest equivalent (`large` = top reasoning, `medium` = everyday coding,
-`small` = fast/cheap).
-
-## Who does what
-
-- **Lead (`large`)**: explores architecture/design questions (after `Explore`), writes the spec before
-  changing code, reviews every diff and output, handles complex bugs or cross-module refactoring when
-  `implementer` stalls, and runs the final verification.
-- **`implementer` (`medium`)**: implements code changes from the lead's spec, writes/updates docs and
-  builds to verify. Stops and reports if a spec is ambiguous or the same failure repeats twice.
-- **`Explore` (`small`)**: fast file/symbol lookup, collecting build/command output, and mechanical edits.
-
-## Quota budget (all agents and providers)
-
-Quota is finite and shared across sessions. Never try to "use up" or balance quotas across models.
-
-- Default to the cheapest tier that can do the job: `small` for search and mechanical work, `medium`
-  for code, `large` only for planning, review, and hard bugs.
-- No multi-agent swarms, parallel workers, or workflows unless the user asks for them in that request.
-- One task per conversation. Start a new conversation for each new feature or unrelated topic;
-  never continue a long history just to keep context.
-- Split large requests into phases (one feature each) with a build check per phase. Stop and report
-  after the phase instead of chaining the next one.
-- Stop and report when the same build or test failure repeats twice, or after about 40 tool steps
-  without reaching the phase goal.
+- Definitions in `.agents/` declare a `tier`, never a model. Use the lowest tier that fits; go up only after a real failure.
+- Briefs: max ~25 lines, general and direct: goal, files in scope, constraints, check name. No code except a diff to review.
+- Claude runs only through its own CLI and Anthropic account, never as a model inside Antigravity:
+  `.agents/lib/claude-worker.sh <profile> [--model haiku|sonnet|opus] < brief.md`. It is a clean session that sees only the brief and
+  `.agents/workers/<profile>.md` (`coder`, `reviewer`; add one per kind of task).
+- Gemini from Claude: `agy -p "Read <brief.md> and review it" --mode plan --model gemini-4-neon-medium`.
+- No swarms or parallel workers unless the user asks in that request. One task per conversation; split large requests into phases and
+  stop after each one.
+- Stop and report after the same failure twice, or ~40 tool steps without reaching the goal.

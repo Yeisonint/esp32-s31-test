@@ -1,6 +1,6 @@
 # Skill guide and catalogue (esp32-s31-test)
 
-For developers and for agents. Developers: read sections 1-5 and run the scripts directly. Agents: this is the catalogue; the per-skill reference starts at "Skill reference". Rule: `.agents/rules/skills.md` (update this file whenever a skill changes).
+Guide to the repository skills for developers. Agents load each `SKILL.md` directly and do not need this file. Maintenance rule: `.agents/rules/skills.md`.
 
 ## 1. What is a skill
 

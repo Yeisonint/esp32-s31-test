@@ -1,6 +1,6 @@
 ---
 name: Explore
-description: Reader and mechanical worker on the small model tier. Use to locate symbols, files, call sites, defines, config values or log lines, to collect command output, and for simple, fully specified mechanical edits. Not for design, debugging, new logic or anything that needs judgment.
+description: Reader and mechanical worker on the small model tier. Use to sweep many files or logs and return only the conclusion, or for fully specified mechanical edits (same edit across many files, renames from an explicit list). Not for single lookups, design, debugging or new logic.
 model: haiku
 tools: Read, Grep, Glob, Bash, Edit, Write
 ---

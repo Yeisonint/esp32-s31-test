@@ -38,8 +38,8 @@ Generates an offline Read-the-Docs Sphinx HTML site (`build/docs/html/index.html
 
 Both the standalone/embedded HTML (`/docs`, with unified ESP32-S31 Web Console / LCD dark navy + cyan theme and `<- Test Console` return link to `/`) and the Sphinx RTD site are generated from the same sources.
 
-## Code Documentation Pass (`tier: small`)
-Before generating `/fw-docs`, run a small-tier (`haiku` / `hydrogen`) documentation pass on any newly added C/H functions or structs under `apps/` using concise, non-verbose Doxygen (`@brief`, `@param`, `@return`, and struct field `/**< ... */`).
+## Before generating
+Document newly added C/H functions and structs under `apps/` with concise Doxygen (`@brief`, `@param`, `@return`, field `/**< ... */`).
 
 ## Output contract
 - Success:

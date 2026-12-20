@@ -1,6 +1,6 @@
 ---
 name: implementer
-description: Writes and changes code on the medium model tier from a precise spec given by the lead (main session) - new logic, bug fixes, refactors, overlays, Kconfig. Use for every code-writing task; the lead plans and reviews, this agent implements.
+description: Writes substantial code changes (several files, or a solution not known yet) from a short spec given by the main session - new logic, bug fixes, refactors, overlays, Kconfig. Not for trivial edits.
 model: sonnet
 tools: Read, Grep, Glob, Bash, Edit, Write
 ---

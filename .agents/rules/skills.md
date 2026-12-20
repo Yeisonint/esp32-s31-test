@@ -1,15 +1,8 @@
-# Skills maintenance
+# Skills and scripts maintenance
 
-- `skill_use.md` (repo root) is the catalogue of every skill: purpose, invocation, options, outputs,
-  and safety limits. Keep it in sync with `.agents/skills/`.
-- Any change to a skill (added, removed, renamed, changed option, default, or output) must update
-  `skill_use.md` in the same change. Also update the Claude stub in `.claude/skills/<name>/SKILL.md`
-  when its frontmatter (name, description, tier/model) changes.
-- Skill scripts follow the output contract:
-  - Success: one `OK ...` line per unit on stdout.
-  - Failure: `FAIL <unit> <step>: <decisive error>`, `cause: <probable cause>`, `log: <path>`, non-zero exit.
-  - Full verbose output goes to `~/.cache/build-logs/<skill>.log` (no banners or color spam on stdout).
-- Test every new or modified skill script before finishing:
-  - `--help` exits `0` with clear usage;
-  - offline/no-hardware execution succeeds (`fw_docs.sh --no-build --standalone`, `fw_build.sh`, etc.).
-- Keep all skills strictly project-generic to ESP32-S31 Zephyr (`esp32-s31-test`) in English.
+- The skill lives in `.agents/skills/<name>/`; `.claude/skills/<name>/SKILL.md` is a stub (Claude frontmatter plus an injection of the real
+  file). The same applies to `.claude/agents/` and `.claude/rules/`. Update a stub only when its frontmatter changes.
+- When a skill changes its options, defaults or output, update `skill_use.md` in the same change.
+- Output contract: one `OK ...` line per unit on success; on failure `FAIL <unit> <step>: <error>`, `cause:`, `log:` and a non-zero exit.
+  Full output goes to `~/.cache/build-logs/`.
+- Test every changed script: `--help` exits 0 and it runs without hardware.
