@@ -1,0 +1,14 @@
+diff -ruN a/drivers/wifi/esp32/Kconfig.esp32 b/drivers/wifi/esp32/Kconfig.esp32
+--- a/drivers/wifi/esp32/Kconfig.esp32	2026-12-20 16:47:03.526654903 -0500
++++ b/drivers/wifi/esp32/Kconfig.esp32	2026-12-20 16:47:03.535665145 -0500
+@@ -5,7 +5,9 @@
+ 	default y
+ 	depends on DT_HAS_ESPRESSIF_ESP32_WIFI_ENABLED
+ 	depends on ZEPHYR_HAL_ESPRESSIF_MODULE_BLOBS || BUILD_ONLY_NO_BLOBS
+-	depends on !SMP
++	# ESP32-S31: the application keeps the driver's threads on CPU0, where its
++	# interrupt is allocated (esprv_int_enable/disable act on the calling CPU).
++	depends on !SMP || (SOC_ESP32S31_HPCORE && SCHED_CPU_MASK)
+ 	select THREAD_CUSTOM_DATA
+ 	select EVENTS
+ 	select NET_L2_WIFI_MGMT

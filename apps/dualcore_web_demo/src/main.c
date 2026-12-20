@@ -611,7 +611,7 @@ void app_get_status_snapshot(struct app_status_snapshot *out)
 	out->lp_wdt_timeouts = lp_wdt_timeouts;
 	out->lp_wdt_alert = lp_wdt_alert;
 	out->boot_btn_count = boot_btn_count;
-	out->smp_supported = false;
+	out->smp_supported = IS_ENABLED(CONFIG_SMP);
 	out->cpu0_load_pct = cpu0_load_pct;
 	out->fps = lvgl_fps;
 	out->sram_used_bytes = sram_used_bytes;
@@ -803,31 +803,70 @@ static void start_zperf_servers(void)
 #endif
 
 #ifdef CONFIG_SMP
-/**
- * @brief Keep a cooperative thread on CPU0.
- *
- * Zephyr subsystems and the BLE controller run cooperative threads that may rely
- * on not running in parallel with each other.
- *
- * @param thread    Thread visited by k_thread_foreach_unlocked().
- * @param user_data Unused.
+/* Preemptible threads that must stay on CPU0: the Wi-Fi blob task and the thread that calls
+ * the Wi-Fi driver. The blob masks its interrupt with esprv_int_disable(), which acts on the
+ * calling CPU, and its interrupt is allocated on CPU0.
  */
-static void pin_coop_thread(const struct k_thread *thread, void *user_data)
+static const char *const cpu0_thread_names[] = { "wifi", "wifi_ctrl" };
+
+/** Pinning pass state for pin_cpu0_thread(). */
+struct pin_pass {
+	int failed;  /**< Threads that could not be pinned (runnable) */
+	bool report; /**< Print each failure */
+};
+
+/**
+ * @brief Tell whether a thread must stay on CPU0.
+ * @param tid Thread to check.
+ * @return true for cooperative threads and the threads in cpu0_thread_names.
+ */
+static bool needs_cpu0(k_tid_t tid)
 {
+	/* Zephyr subsystems and the BLE controller run cooperative threads that may rely
+	 * on not running in parallel with each other.
+	 */
+	if (k_thread_priority_get(tid) < 0) {
+		return true;
+	}
+
+	const char *name = k_thread_name_get(tid);
+
+	if (name == NULL) {
+		return false;
+	}
+	for (size_t i = 0; i < ARRAY_SIZE(cpu0_thread_names); i++) {
+		if (strcmp(name, cpu0_thread_names[i]) == 0) {
+			return true;
+		}
+	}
+	return false;
+}
+
+/**
+ * @brief Pin a thread to CPU0 if needs_cpu0() says so.
+ * @param thread    Thread visited by k_thread_foreach_unlocked().
+ * @param user_data struct pin_pass of this pass.
+ */
+static void pin_cpu0_thread(const struct k_thread *thread, void *user_data)
+{
+	struct pin_pass *pass = user_data;
 	k_tid_t tid = (k_tid_t)thread;
 
-	ARG_UNUSED(user_data);
-
-	if (k_thread_priority_get(tid) >= 0) {
+	if ((tid == k_current_get()) || !needs_cpu0(tid) || (thread->base.cpu_mask == BIT(0))) {
 		return;
 	}
 
+	/* Fails with -EINVAL while the thread is ready; the caller retries. */
 	int rc = k_thread_cpu_pin(tid, 0);
 
 	if (rc < 0) {
-		const char *name = k_thread_name_get(tid);
+		pass->failed++;
+		if (pass->report) {
+			const char *name = k_thread_name_get(tid);
 
-		printk("[SMP] cannot pin thread %s: %d\n", (name != NULL) ? name : "?", rc);
+			printk("[SMP] cannot pin thread %s: %d\n",
+			       (name != NULL) ? name : "?", rc);
+		}
 	}
 }
 
@@ -836,7 +875,16 @@ static void pin_coop_thread(const struct k_thread *thread, void *user_data)
  */
 static void start_second_core(void)
 {
-	k_thread_foreach_unlocked(pin_coop_thread, NULL);
+	/* A ready thread cannot be pinned: sleep so that lower priority threads block. */
+	for (int attempt = 0; attempt < 20; attempt++) {
+		struct pin_pass pass = { .failed = 0, .report = (attempt == 19) };
+
+		k_thread_foreach_unlocked(pin_cpu0_thread, &pass);
+		if (pass.failed == 0) {
+			break;
+		}
+		k_msleep(10);
+	}
 	k_smp_cpu_start(1, NULL, NULL);
 	printk("[SMP] %u CPUs online\n", arch_num_cpus());
 }

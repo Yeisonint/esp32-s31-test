@@ -16,6 +16,12 @@ target_sources(app PRIVATE
   ../common/weact_tft/weact_tft_pads.c
 )
 
+# SMP build: mbedTLS / TF-PSA-Crypto locks (smp.conf sets CONFIG_TF_PSA_CRYPTO_USER_CONFIG_FILE).
+if(CONFIG_SMP AND CONFIG_TF_PSA_CRYPTO)
+  target_sources(app PRIVATE src/tls_threading.c)
+  zephyr_include_directories(tls_threading)
+endif()
+
 # Generated artifacts (fw-docs embed header) live outside src/ so agents and
 # code graphs do not index them.
 target_include_directories(app PRIVATE generated)

@@ -83,8 +83,8 @@ struct app_status_snapshot {
 	uint32_t lp_wdt_timeouts; /**< HP watchdog timeout counter from LP supervisor */
 	bool lp_wdt_alert; /**< True while LP supervisor flags an HP timeout */
 	uint32_t boot_btn_count; /**< HP GPIO61 BOOT button press count */
-	bool smp_supported; /**< False on ESP32-S31 Zephyr (single HP core active) */
-	uint16_t cpu0_load_pct; /**< HP core 0 CPU load in tenths of percent */
+	bool smp_supported; /**< True in the SMP build (both HP cores run Zephyr, smp.conf) */
+	uint16_t cpu0_load_pct; /**< HP CPU load in tenths of percent (mean of both cores under SMP) */
 	uint16_t fps; /**< LVGL TFT frames per second */
 	uint32_t sram_used_bytes; /**< Internal SRAM statically/dynamically used */
 	uint32_t sram_total_bytes; /**< Total internal SRAM capacity */

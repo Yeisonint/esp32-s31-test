@@ -46,7 +46,7 @@ On WSL2 the check runs its web and audio tests with the Windows Python, to avoid
 | **HP Core 0** (`esp32s31/hpcore`) | `main` (prio 5) | LVGL v9 4-tab touchscreen UI (`ILI9341` `240x320` SPI2 + AXI GDMA + XPT2046 pointer), `SSD1306` (`128x32` I2C1) summary, Ethernet/DHCPv4/ICMP gateway ping, WS2812 LED driver (`GPIO60` RMT), `GPIO61` BOOT button input, and 1 Hz CPU0/FPS/SRAM/PSRAM telemetry |
 | **HP Core 0** (`esp32s31/hpcore`) | `audio_dsp_tid` (prio 3) | 48 kHz / 16-bit full-duplex `I2S0` + `ES8311` (`I2C0` `0x18`) + `NS4150B` speaker amp (`PA_CTRL GPIO57`), PSRAM mic recording & song/stream playback, 4096-point Hann-windowed FPU FFT (32 spectrum bins, peak Hz, dBFS, compute us) |
 | **HP Core 0** (`esp32s31/hpcore`) | HTTPS server and `dualcore_ws_tid` (both prio 6) & BLE host | TCP port `443` (`80` redirects): web portal (`/`), `/docs`, `/api/*`, WAV export, streamed PCM song/live upload (`web_server.c`), WebSocket push (`web_ws.c`), and BLE active scan + ACL link (`bt_audio.c`) |
-| **HP Core 1** | Not active | **SMP unsupported in this ESP32-S31 Zephyr port**: `zephyr/soc/espressif/esp32s31/hw_init.c` hardcodes `core_nums = 1` and `soc.c` gates CPU1 reset/clock when `!CONFIG_SMP`. All HP workloads share HP Core 0. |
+| **HP Core 1** | Default build: not active. SMP build: preemptible threads | Upstream Zephyr runs the S31 single core, so the default build keeps CPU1 in reset and all HP workloads share HP Core 0. The SMP build (see "SMP build") starts CPU1 with `patches/zephyr/0007`: preemptible threads (`main`, `audio_dsp_tid`, HTTPS, WebSocket) run on either core; cooperative, `wifi` and `wifi_ctrl` threads stay on HP Core 0. The UI shows `SMP` or `1xHP`, JSON `smp_supported`. |
 | **LP Core** (`esp32s31/lpcore`) | Bare-metal LP loop (`remote/src/main.c`) | Supervisor role: 1 Hz heartbeat TX (`lp_supervisor_msg` over `&mbox0`), HP keepalive watchdog (`hp_alive_msg`, 5-tick timeout counter/alert), and LP uptime tracking. Note: `GPIO61` BOOT button (`sw0`, `&gpio1 29`) cannot be routed to the LP core (`lp_gpio` is limited to 8 LP domain pins), so BOOT presses are handled on HP Core 0. |
 
 ## Feature Notes & Known Platform Limitations
@@ -147,7 +147,7 @@ python3 scripts/send_audio.py --synth sweep --duration 5 --host 192.168.1.100
 ./scripts/flash.sh -c hp -p /dev/ttyACM0 -r dualcore_web_demo -m
 ```
 
-### SMP build (both HP cores, Wi-Fi off; experimental)
+### SMP build (both HP cores, experimental)
 
 ```bash
 ./scripts/build.sh -c hp -d build/dualcore_web_demo_smp dualcore_web_demo -- \
@@ -161,8 +161,15 @@ python3 scripts/send_audio.py --synth sweep --duration 5 --host 192.168.1.100
   interrupts stay on CPU0. Cooperative threads (network, BLE, system work queue) are pinned to
   CPU0 first; preemptible threads run on either core.
 - Flash operations park the other core in IRAM (`soc_mp_pause_others()`).
-- Upstream Zephyr disables Bluetooth under SMP; the patch allows it on the S31 with
-  `CONFIG_SCHED_CPU_MASK`, relying on the pinning above.
+- Upstream Zephyr disables Bluetooth and the Espressif Wi-Fi driver under SMP; `0007` and
+  `patches/zephyr/0010` allow them on the S31 with `CONFIG_SCHED_CPU_MASK`, relying on the
+  pinning above. The Wi-Fi blob task (`wifi`) and `wifi_ctrl` are also pinned to CPU0: the blob
+  masks its interrupt with `esprv_int_disable()`, which acts on the calling CPU only.
+- mbedTLS / TF-PSA-Crypto are built with `MBEDTLS_THREADING_C` (`tls_threading/`,
+  `src/tls_threading.c`, Zephyr mutexes). Zephyr has no option for it, and without it the
+  mbedTLS heap, the PSA key slots and the PSA random generator are unlocked: parallel TLS
+  handshakes on both cores corrupted the heap (load fault in AES-GCM, or `mbedtls_exit()`
+  hanging the board).
 - The reported CPU load is the mean of both cores (the UI and JSON name `cpu0` is unchanged).
 - The I2S driver keeps its GDMA and timer callbacks out of thread paths with `irq_lock()`,
   which under SMP masks only the local CPU. `patches/zephyr/0008` takes the same (global)
@@ -173,5 +180,10 @@ python3 scripts/send_audio.py --synth sweep --duration 5 --host 192.168.1.100
   ES8311 write leaves the microphone muted until the next `audio_codec_start()` (`fft_db`
   stuck at -90 dBFS). `patches/zephyr/0009` ignores calls without an event of the controller.
 
-Internal SRAM: 442 112 of 484 272 B. On the board 2026-12-20: `dualcore_web_demo_fft` 13/14 at
+Internal SRAM: 482 389 of 484 272 B with Wi-Fi (`build_report.py dualcore_web_demo_smp`); the
+default build uses 455 516 B. On the board 2026-12-20: `dualcore_web_demo_fft` 13/14 at
 `vol=85` (the miss was one reading taken by room noise), `audio_rx_err`/`audio_tx_err` 0.
+With Wi-Fi: `smp_wifi` 10/10 reboot cycles (stored network, HTTPS on both interfaces, 566/0
+requests), `smp_flash` x100 under Wi-Fi load, `dualcore_web_demo_tls_audio` on both IPs OK.
+`dualcore_web_demo_latency`: Wi-Fi GET 375/599 ms, Ethernet 246/268 ms (median/p90),
+16 FPS, CPU 41-44 % (mean of both cores). `cpu_threads` does not support SMP yet.
