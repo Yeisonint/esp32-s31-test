@@ -11,5 +11,5 @@ tier: medium
 
 ## Wrapper & Build Paths
 - `./scripts/build.sh` always builds into `build/<app>/<core>/` with `.venv/bin` on `PATH` and `ZEPHYR_BASE` unset so west resolves the workspace manifest automatically.
-- Use `/fw-build` (`.agents/skills/fw-build/scripts/fw_build.sh`) for standardized logging and concise memory usage reporting.
+- Use `/fw-build` (`.agents/skills/fw-build/scripts/fw_build.sh`) for one-line build results (`--mem` for memory usage).
 - Keep `CMakeLists.txt` free of hardcoded workstation paths or toolchain binaries.

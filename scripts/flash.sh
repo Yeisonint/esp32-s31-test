@@ -22,6 +22,7 @@ Options:
   -r, --watchdog-reset      Use --reset-type watchdog-reset (useful for USB Serial/JTAG).
   -m, --monitor             Open 'west espressif monitor' after flashing.
       --monitor-only        Only open the serial monitor without flashing.
+  -v, --verbose             Stream the full esptool/west output.
   -h, --help                Show this help message.
 
 Examples:
@@ -36,6 +37,8 @@ BUILD_DIR=""
 PORT=""
 WATCHDOG_RESET=0
 RUN_MONITOR=0
+VERBOSE=0
+LOG="${BUILD_LOG_DIR:-${HOME}/.cache/build-logs}/fw-flash.log"
 MONITOR_ONLY=0
 APP_ARG="dualcore_web_demo"
 APP_SET=0
@@ -76,6 +79,10 @@ while [[ $# -gt 0 ]]; do
             ;;
         -m|--monitor)
             RUN_MONITOR=1
+            shift
+            ;;
+        -v|--verbose)
+            VERBOSE=1
             shift
             ;;
         --monitor-only)
@@ -153,6 +160,25 @@ if [[ ${MONITOR_ONLY} -eq 0 ]]; then
         FLASH_BASE_CMD+=(--esp-device "${PORT}")
     fi
 
+    mkdir -p "${LOG%/*}"
+    : >"${LOG}"
+
+    # Run one flash command quietly; on failure print the cause and stop.
+    run_flash() {
+        local rc=0
+        if [[ ${VERBOSE} -eq 1 ]]; then
+            "$@" 2>&1 | tee -a "${LOG}" || rc=$?
+        else
+            "$@" >>"${LOG}" 2>&1 || rc=$?
+        fi
+        if [[ ${rc} -ne 0 ]]; then
+            echo "FAIL flash ${BUILD_DIR#"${ROOT_DIR}"/} port=${PORT:-auto} (exit ${rc})"
+            grep -E 'Error|ERROR|FATAL|Failed|No serial' "${LOG}" | head -n 3 | cut -c1-200 | sed 's/^/     /' || true
+            echo "     log: ${LOG}"
+            exit "${rc}"
+        fi
+    }
+
     DOMAINS=()
     if [[ ${WATCHDOG_RESET} -eq 1 && -f "${BUILD_DIR}/domains.yaml" ]]; then
         mapfile -t DOMAINS < <("${VENV_BIN}/python" - "${BUILD_DIR}/domains.yaml" <<'EOF'
@@ -167,7 +193,6 @@ EOF
     fi
 
     if [[ ${WATCHDOG_RESET} -eq 1 && ${#DOMAINS[@]} -gt 1 ]]; then
-        echo "Flashing multi-domain sysbuild from: ${BUILD_DIR}"
         for idx in "${!DOMAINS[@]}"; do
             domain="${DOMAINS[$idx]}"
             FLASH_CMD=("${FLASH_BASE_CMD[@]}" --domain "${domain}")
@@ -179,7 +204,7 @@ EOF
             if [[ ${#EXTRA_ARGS[@]} -gt 0 ]]; then
                 FLASH_CMD+=("${EXTRA_ARGS[@]}")
             fi
-            "${FLASH_CMD[@]}"
+            run_flash "${FLASH_CMD[@]}"
         done
     else
         FLASH_CMD=("${FLASH_BASE_CMD[@]}")
@@ -190,9 +215,9 @@ EOF
             FLASH_CMD+=("${EXTRA_ARGS[@]}")
         fi
 
-        echo "Flashing from: ${BUILD_DIR}"
-        "${FLASH_CMD[@]}"
+        run_flash "${FLASH_CMD[@]}"
     fi
+    echo "OK   flash ${BUILD_DIR#"${ROOT_DIR}"/} port=${PORT:-auto} (${SECONDS}s)"
 fi
 
 if [[ ${RUN_MONITOR} -eq 1 ]]; then
@@ -201,7 +226,7 @@ if [[ ${RUN_MONITOR} -eq 1 ]]; then
         MON_CMD+=(-p "${PORT}")
     fi
 
-    echo "Opening serial monitor (Ctrl+] to exit)..."
+    echo "Serial monitor (Ctrl+] to exit)"
     # west espressif monitor looks up the build in the current working directory
     (cd "${BUILD_DIR}" && "${MON_CMD[@]}")
 fi

@@ -22,14 +22,20 @@ Options:
   -c, --core <hp|lp|both>   Target core (also accepts: hpcore, lpcore, all).
                             Default: both
   -p, --pristine            Pristine build (-p always).
+  -m, --mem                 Also print the memory usage table.
+  -v, --verbose             Stream the full west/CMake output.
       --no-sysbuild         Disable --sysbuild on hpcore (use Simple Boot).
       --sysbuild            Force --sysbuild even on lpcore.
   -S, --snippet <name>      Apply a Zephyr snippet (repeatable).
   -d, --build-dir <dir>     Base output directory (default: build/<app>).
   -h, --help                Show this help message.
 
+Output is one OK/FAIL line per core (plus app warnings); the full log goes to
+~/.cache/build-logs/.
+
 Examples:
   $(basename "$0") dualcore_web_demo
+  $(basename "$0") -c hp -m dualcore_web_demo
   $(basename "$0") -c hp dualcore_web_demo
   $(basename "$0") -c hp -p hello_dualcore
   $(basename "$0") -c hp --no-sysbuild /absolute/path/to/my_app
@@ -57,6 +63,9 @@ list_available_apps() {
 
 CORE_SELECT="both"
 PRISTINE=0
+SHOW_MEM=0
+VERBOSE=0
+LOG_DIR="${BUILD_LOG_DIR:-${HOME}/.cache/build-logs}"
 SYSBUILD_MODE="auto"
 BUILD_BASE=""
 SNIPPETS=()
@@ -76,6 +85,14 @@ while [[ $# -gt 0 ]]; do
             ;;
         -p|--pristine)
             PRISTINE=1
+            shift
+            ;;
+        -m|--mem)
+            SHOW_MEM=1
+            shift
+            ;;
+        -v|--verbose)
+            VERBOSE=1
             shift
             ;;
         --no-sysbuild)
@@ -205,7 +222,7 @@ cleanup_zephyr_patches() {
         local p="${APPLIED_ZEPHYR_PATCHES[$idx]}"
         if git -C "${ROOT_DIR}/zephyr" apply --reverse --check "${p}" >/dev/null 2>&1; then
             if git -C "${ROOT_DIR}/zephyr" apply --reverse "${p}" >/dev/null 2>&1; then
-                echo "Reverted Zephyr patch: $(basename "${p}")"
+                [[ ${VERBOSE} -eq 0 ]] || echo "Reverted Zephyr patch: $(basename "${p}")"
             fi
         fi
     done
@@ -218,11 +235,11 @@ apply_zephyr_patches() {
     for p in "${patch_dir}"/*.patch; do
         [[ -e "${p}" ]] || continue
         if git -C "${ROOT_DIR}/zephyr" apply --reverse --check "${p}" >/dev/null 2>&1; then
-            echo "Zephyr patch already applied: $(basename "${p}")"
+            [[ ${VERBOSE} -eq 0 ]] || echo "Zephyr patch already applied: $(basename "${p}")"
         else
             git -C "${ROOT_DIR}/zephyr" apply "${p}"
             APPLIED_ZEPHYR_PATCHES+=("${p}")
-            echo "Applied Zephyr patch for build: $(basename "${p}")"
+            [[ ${VERBOSE} -eq 0 ]] || echo "Applied Zephyr patch for build: $(basename "${p}")"
         fi
     done
 }
@@ -260,19 +277,60 @@ build_core() {
         cmd+=("${EXTRA_ARGS[@]}")
     fi
 
-    echo "============================================================"
-    echo "Building '${APP_NAME}' for ${core} (${board})"
-    echo "  App:      ${APP_DIR}"
-    echo "  Output:   ${out_dir}"
-    echo "  Sysbuild: $([[ ${use_sysbuild} -eq 1 ]] && echo 'yes' || echo 'no')"
-    echo "============================================================"
+    local log="${LOG_DIR}/fw-build-${APP_NAME}-${core}.log"
+    local rc=0
+    local start=${SECONDS}
 
-    "${cmd[@]}"
+    mkdir -p "${LOG_DIR}"
+    if [[ ${VERBOSE} -eq 1 ]]; then
+        "${cmd[@]}" 2>&1 | tee "${log}" || rc=$?
+    else
+        "${cmd[@]}" >"${log}" 2>&1 || rc=$?
+    fi
 
-    echo ""
-    echo "Generated artifacts for ${core}:"
-    find "${out_dir}" -maxdepth 3 \( -name "zephyr.bin" -o -name "zephyr.elf" \) | sort | sed 's/^/  - /'
-    echo ""
+    if [[ ${rc} -ne 0 ]]; then
+        echo "FAIL build ${APP_NAME} ${core} (exit ${rc})"
+        grep -E 'error:|FATAL ERROR:|CMake Error|overflowed by|undefined reference|^FAILED:' "${log}" \
+            | head -n 3 | cut -c1-200 | sed 's/^/     /' || true
+        echo "     log: ${log}"
+        return "${rc}"
+    fi
+
+    save_memory_report "${log}" "${out_dir}"
+
+    # Only warnings from this repository's sources; upstream noise stays in the log.
+    local warnings count=0
+    warnings="$(grep -E "(${APP_DIR}|${ROOT_DIR}/apps)/[^ ]*: warning:" "${log}" | sort -u || true)"
+    [[ -z "${warnings}" ]] || count="$(wc -l <<<"${warnings}")"
+
+    local note=""
+    [[ ${count} -eq 0 ]] || note="  ${count} warning(s)"
+    echo "OK   build ${APP_NAME} ${core} ($((SECONDS - start))s)${note}"
+    [[ ${count} -eq 0 ]] || head -n 5 <<<"${warnings}" | sed "s|^${ROOT_DIR}/|     |" | cut -c1-200
+    [[ ${SHOW_MEM} -eq 0 ]] || print_memory_report "${out_dir}"
+}
+
+# The linker prints memory usage only when it relinks, so keep the last table of
+# every domain next to the build for later --mem requests.
+save_memory_report() {
+    local log="$1" out_dir="$2"
+    mkdir -p "${out_dir}/memory"
+    awk -v dir="${out_dir}/memory" -v def="${APP_NAME}" '
+        BEGIN { name = def }
+        /Performing build step for/ { split($0, q, "\047"); name = q[2] }
+        /^Memory region/ { file = dir "/" name ".txt"; printf "" > file; next }
+        file != "" && /%/ { if ($2 != "0") printf "  %-18s %10s %-2s of %10s %-2s %7s\n", $1, $2, $3, $4, $5, $6 > file; next }
+        { file = "" }
+    ' "${log}"
+}
+
+print_memory_report() {
+    local f
+    for f in "$1"/memory/*.txt; do
+        [[ -s "${f}" ]] || continue
+        echo "[$(basename "${f}" .txt)]"
+        cat "${f}"
+    done
 }
 
 trap cleanup_zephyr_patches EXIT INT TERM
@@ -281,5 +339,3 @@ apply_zephyr_patches
 for core in "${CORES[@]}"; do
     build_core "${core}"
 done
-
-echo "Build completed successfully."

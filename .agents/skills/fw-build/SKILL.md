@@ -5,7 +5,7 @@ tier: small
 ---
 # Firmware build (`fw-build`)
 
-Wraps `./scripts/build.sh` cleanly, keeps verbose west/ninja output in `~/.cache/build-logs/fw-build.log`, and reports one concise status line per unit.
+Thin entry point for `./scripts/build.sh`: one status line per core, full output in `~/.cache/build-logs/fw-build-<app>-<core>.log`.
 
 ## Run
 ```bash
@@ -21,7 +21,9 @@ Wraps `./scripts/build.sh` cleanly, keeps verbose west/ninja output in `~/.cache
 | `-d, --build-dir <dir>` | Base build directory (default `build/<app>`) |
 | `-S, --snippet <name>` | Pass Zephyr snippet to `scripts/build.sh` (repeatable) |
 | `--no-sysbuild` / `--sysbuild` | Override sysbuild mode |
+| `-m, --mem` | Also print the memory usage table (only when the user asks for it) |
+| `-v, --verbose` | Stream the full west/CMake output |
 
 ## Output
-- Success: `OK   build <app> (<core>)  sram=...  flash=...` (one line per requested core)
-- Failure: `FAIL <app> <core>: <error>` + `cause:` + `log: ~/.cache/build-logs/fw-build.log`
+- Success: `OK   build <app> <core> (<t>s)`, plus app warnings if there are any
+- Failure: `FAIL build <app> <core> (exit <n>)`, up to 3 error lines and `log: <path>`

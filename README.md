@@ -85,6 +85,8 @@ pip install \
 
 ## Building with `scripts/build.sh`
 
+Each core prints one `OK`/`FAIL` line (plus warnings from `apps/`); full logs are in `~/.cache/build-logs/`. Add `-m` (`--mem`) for the memory usage table or `-v` (`--verbose`) to stream the whole output. `flash.sh` follows the same rule (`-v` for the `esptool` output).
+
 `scripts/build.sh` automatically uses `.venv` and unsets `ZEPHYR_BASE` to prevent conflicts with other workspaces. Any `patches/zephyr/*.patch` files are applied to `zephyr/` for the duration of the build and cleanly reverted on exit so the vendored `zephyr/` tree stays unmodified. It accepts:
 - A **folder name under `apps/`** (e.g., `dualcore_web_demo`).
 - A **relative path** to a Zephyr application.
@@ -116,6 +118,9 @@ pip install \
 
 # Build an external application by absolute path
 ./scripts/build.sh /absolute/path/to/my_app
+
+# Show memory usage (SRAM, PSRAM, flash)
+./scripts/build.sh -c hp -m dualcore_web_demo
 
 # Forward extra CMake/west arguments after '--'
 ./scripts/build.sh -c hp dualcore_web_demo -- -DCONFIG_LOG=y

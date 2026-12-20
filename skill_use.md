@@ -51,7 +51,7 @@ Script paths (relative to repo root): `.agents/skills/<skill>/scripts/` with `fw
 .agents/skills/fw-build/scripts/fw_build.sh --app dualcore_web_demo --core hp
 .agents/skills/fw-build/scripts/fw_build.sh --app hello_dualcore --core both --pristine
 ```
-Options: `-a|--app <name|path>`, `-c|--core <hp|lp|both>`, `-p|--pristine`, `-d|--build-dir <dir>`, `-S|--snippet <name>`, `--no-sysbuild`, `--sysbuild`, `-h|--help`. Log: `~/.cache/build-logs/fw-build.log`.
+Options: `-a|--app <name|path>`, `-c|--core <hp|lp|both>`, `-p|--pristine`, `-d|--build-dir <dir>`, `-S|--snippet <name>`, `--no-sysbuild`, `--sysbuild`, `-m|--mem` (memory table, on request), `-v|--verbose`, `-h|--help`. Log: `~/.cache/build-logs/fw-build-<app>-<core>.log`.
 
 ### fw-flash
 ```bash

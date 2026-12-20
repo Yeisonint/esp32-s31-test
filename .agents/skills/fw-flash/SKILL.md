@@ -5,7 +5,7 @@ tier: small
 ---
 # Firmware flash (`fw-flash`)
 
-Wraps `./scripts/flash.sh` cleanly and logs verbose `esptool`/`west flash` output to `~/.cache/build-logs/fw-flash.log`.
+Thin entry point for `./scripts/flash.sh`: one `OK`/`FAIL` line, full `esptool`/`west flash` output in `~/.cache/build-logs/fw-flash.log`.
 
 **Safety rule**: Never flash hardware unless the user explicitly asked to flash in the current request.
 
@@ -23,6 +23,7 @@ Wraps `./scripts/flash.sh` cleanly and logs verbose `esptool`/`west flash` outpu
 | `-d, --build-dir <dir>` | Explicit build folder (overrides `build/<app>/<core>`) |
 | `-m, --monitor` | Open interactive serial monitor after flashing |
 | `--monitor-only` | Open serial monitor without flashing |
+| `-v, --verbose` | Stream the full esptool/west output |
 
 ## WSL USB-Serial/JTAG note
 When flashing via `USB-DBG` (`/dev/ttyACM0`, `usbipd` BUSID from `usbipd.exe list`) with `--reset`, USB-Serial/JTAG temporarily disconnects and re-enumerates: re-attach in WSL via `usbipd.exe attach --wsl --busid <busid>` before reading serial logs.

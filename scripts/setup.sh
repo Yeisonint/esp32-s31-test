@@ -45,6 +45,20 @@ done
 
 cd "${ROOT_DIR}"
 
+LOG="${BUILD_LOG_DIR:-${HOME}/.cache/build-logs}/setup.log"
+mkdir -p "${LOG%/*}"
+: >"${LOG}"
+
+# Run a noisy command with its output in the log; on failure show the last lines.
+q() {
+    "$@" >>"${LOG}" 2>&1 && return 0
+    local rc=$?
+    echo "FAIL setup: $* (exit ${rc})" >&2
+    tail -n 3 "${LOG}" | cut -c1-200 | sed 's/^/     /' >&2
+    echo "     log: ${LOG}" >&2
+    exit "${rc}"
+}
+
 if ! command -v python3 >/dev/null 2>&1; then
     echo "Error: python3 is not installed." >&2
     exit 1
@@ -52,15 +66,15 @@ fi
 
 if [[ ! -d "${VENV_DIR}" ]]; then
     echo "[1/5] Creating virtual environment at ${VENV_DIR}..."
-    python3 -m venv "${VENV_DIR}"
+    q python3 -m venv "${VENV_DIR}"
 else
     echo "[1/5] Using existing virtual environment at ${VENV_DIR}."
 fi
 
 if [[ ! -x "${VENV_DIR}/bin/west" ]]; then
     echo "[2/5] Installing west in ${VENV_DIR}..."
-    "${VENV_DIR}/bin/pip" install --upgrade pip
-    "${VENV_DIR}/bin/pip" install "west>=0.14.0"
+    q "${VENV_DIR}/bin/pip" install --upgrade pip
+    q "${VENV_DIR}/bin/pip" install "west>=0.14.0"
 else
     echo "[2/5] west is already installed in ${VENV_DIR}."
 fi
@@ -70,7 +84,7 @@ unset ZEPHYR_BASE
 
 if [[ ! -d "${ROOT_DIR}/.west" ]]; then
     echo "[3/5] Initializing .west from manifest/west.yml..."
-    west init -l manifest
+    q west init -l manifest
 else
     echo "[3/5] .west is already initialized."
 fi
@@ -80,8 +94,8 @@ UPDATE_CMD=(west update --narrow)
 if [[ -n "${CACHE_DIR}" ]]; then
     UPDATE_CMD+=(--path-cache "${CACHE_DIR}")
 fi
-"${UPDATE_CMD[@]}"
-west blobs fetch hal_espressif
+q "${UPDATE_CMD[@]}"
+q west blobs fetch hal_espressif
 
 PATCH_DIR="${ROOT_DIR}/patches/zephyr"
 if [[ -d "${PATCH_DIR}" ]]; then
@@ -98,14 +112,9 @@ if [[ -d "${PATCH_DIR}" ]]; then
 fi
 
 echo "[5/5] Installing minimal Python dependencies (base, hal_espressif, mcuboot)..."
-"${VENV_DIR}/bin/pip" install \
+q "${VENV_DIR}/bin/pip" install \
     -r "${ROOT_DIR}/zephyr/scripts/requirements-base.txt" \
     -r "${ROOT_DIR}/modules/hal/espressif/zephyr/requirements.txt" \
     -r "${ROOT_DIR}/bootloader/mcuboot/zephyr/requirements.txt"
 
-echo ""
-echo "============================================================"
-echo "Setup completed successfully."
-echo "Test building dualcore_web_demo for HP + LP cores with:"
-echo "  ./scripts/build.sh -c hp dualcore_web_demo"
-echo "============================================================"
+echo "OK   setup  next: ./scripts/build.sh -c hp dualcore_web_demo  (log: ${LOG})"
