@@ -17,7 +17,10 @@ ESP32-S31 Zephyr RTOS workspace for the `esp32s31_function_coreboard` (HP core `
 - **Build output** (`build/`, `*.map`, `*.elf`): may be analyzed, but never dumped raw. Use `.agents/checks/build_report.sh <app>`
   (memory, largest symbols and libraries); extend that script if something is missing. The indexer ignore files still exclude it.
 - **Edits**: search first, read only the needed ranges, smallest change that meets the request, targeted replacements.
-- **Hardware writes** (flash, reset, serial or SSH writes to peripherals) only when the user explicitly asks.
+- **Board access** (test board, standing permission): connect to it, reset it, and read its flash, memory and registers
+  (`esptool` read commands, serial or SSH reads) whenever needed, without asking.
+- **Hardware writes** (flashing or erasing, eFuse or register writes, serial or SSH writes to peripherals) only when the
+  user explicitly asks. Never burn eFuses without confirmation.
 - **Git**: never commit, push, tag or amend without an explicit request. Conventional Commits, scope = app or area, e.g.
   `fix(dualcore_web_demo): ...`, imperative, max 72 characters, no AI mentions or trailers. Never commit secrets, builds or graphs.
 - **Branch**: work and commit directly on `main`; create or switch to another branch only when the user asks for it.
