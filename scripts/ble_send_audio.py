@@ -81,6 +81,14 @@ async def main() -> int:
     chunk_sec = CHUNK_SAMPLES / SAMPLE_RATE_HZ
 
     async with BleakClient(dev, timeout=15.0) as client:
+        # The MTU exchange finishes shortly after connecting (Windows reports 23 until then).
+        for _ in range(30):
+            if client.mtu_size - 3 >= chunk_bytes:
+                break
+            await asyncio.sleep(0.1)
+        if client.mtu_size - 3 < chunk_bytes:
+            print(f"ERROR: MTU {client.mtu_size} too small for {chunk_bytes}-byte chunks", file=sys.stderr)
+            return 3
         print(f"Connected={client.is_connected}, MTU={client.mtu_size}")
         total_chunks = (len(pcm) + chunk_bytes - 1) // chunk_bytes
         print(f"Streaming {len(pcm)} bytes ({len(pcm) / (2 * SAMPLE_RATE_HZ):.2f}s @ 8kHz mono) in {total_chunks} chunks...")
