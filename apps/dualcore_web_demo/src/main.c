@@ -20,6 +20,7 @@
 #include <zephyr/net/ethernet.h>
 #include <zephyr/net/icmp.h>
 #include <zephyr/net/phy.h>
+#include <zephyr/kernel/smp.h>
 #include <zephyr/sys/cpu_load.h>
 #include <zephyr/sys/sys_heap.h>
 #ifdef CONFIG_NET_ZPERF
@@ -560,16 +561,23 @@ static void refresh_ipv4_state(struct net_if *iface)
 static struct app_status_snapshot __attribute__((section(".ext_ram.bss"))) ui_snap;
 
 /**
- * @brief Refresh 1 Hz CPU0 load, LVGL FPS, and SRAM/PSRAM memory telemetry.
+ * @brief Refresh 1 Hz CPU load (mean of the online cores), LVGL FPS, and SRAM/PSRAM memory telemetry.
  */
 static void refresh_telemetry(void)
 {
-	int load = cpu_load_get_cpu(0U, true);
+	int load = 0;
 	struct sys_memory_stats hs = { 0 };
+
+	for (unsigned int cpu = 0U; cpu < arch_num_cpus(); cpu++) {
+		int cpu_load = cpu_load_get_cpu(cpu, true);
+
+		load += (cpu_load > 0) ? cpu_load : 0;
+	}
+	load /= (int)arch_num_cpus();
 
 	(void)sys_heap_runtime_stats_get(&_system_heap.heap, &hs);
 	k_mutex_lock(&state_lock, K_FOREVER);
-	cpu0_load_pct = (load >= 0) ? (uint16_t)load : 0U;
+	cpu0_load_pct = (uint16_t)load;
 	lvgl_fps = (uint16_t)lvgl_frame_cnt;
 	lvgl_frame_cnt = 0U;
 	sram_used_bytes = (uint32_t)((uintptr_t)_end - (uintptr_t)user_sram_org);
@@ -794,6 +802,46 @@ static void start_zperf_servers(void)
 }
 #endif
 
+#ifdef CONFIG_SMP
+/**
+ * @brief Keep a cooperative thread on CPU0.
+ *
+ * Zephyr subsystems and the BLE controller run cooperative threads that may rely
+ * on not running in parallel with each other.
+ *
+ * @param thread    Thread visited by k_thread_foreach_unlocked().
+ * @param user_data Unused.
+ */
+static void pin_coop_thread(const struct k_thread *thread, void *user_data)
+{
+	k_tid_t tid = (k_tid_t)thread;
+
+	ARG_UNUSED(user_data);
+
+	if (k_thread_priority_get(tid) >= 0) {
+		return;
+	}
+
+	int rc = k_thread_cpu_pin(tid, 0);
+
+	if (rc < 0) {
+		const char *name = k_thread_name_get(tid);
+
+		printk("[SMP] cannot pin thread %s: %d\n", (name != NULL) ? name : "?", rc);
+	}
+}
+
+/**
+ * @brief Start CPU1 once all drivers have allocated their interrupts on CPU0.
+ */
+static void start_second_core(void)
+{
+	k_thread_foreach_unlocked(pin_coop_thread, NULL);
+	k_smp_cpu_start(1, NULL, NULL);
+	printk("[SMP] %u CPUs online\n", arch_num_cpus());
+}
+#endif /* CONFIG_SMP */
+
 /**
  * @brief HP core entry point.
  * @return 0 on exit.
@@ -878,6 +926,9 @@ int main(void)
 	web_server_start();
 #ifdef CONFIG_NET_ZPERF
 	start_zperf_servers();
+#endif
+#ifdef CONFIG_SMP
+	start_second_core();
 #endif
 
 	struct phy_link_state link_state = {0};

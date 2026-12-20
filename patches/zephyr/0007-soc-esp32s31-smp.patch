@@ -56,7 +56,7 @@ diff -ruN a/soc/espressif/esp32s31/Kconfig.soc b/soc/espressif/esp32s31/Kconfig.
 diff -ruN a/soc/espressif/esp32s31/smp.c b/soc/espressif/esp32s31/smp.c
 --- a/soc/espressif/esp32s31/smp.c	1969-12-31 19:00:00.000000000 -0500
 +++ b/soc/espressif/esp32s31/smp.c	2026-12-20 13:49:03.525195958 -0500
-@@ -0,0 +1,166 @@
+@@ -0,0 +1,280 @@
 +/*
 + * Copyright (c) 2026
 + * SPDX-License-Identifier: Apache-2.0
@@ -65,7 +65,8 @@ diff -ruN a/soc/espressif/esp32s31/smp.c b/soc/espressif/esp32s31/smp.c
 + * Derived from the ESP32-P4 SMP RFC (zephyr PR #126531); the FPU flush IPI
 + * follows arch/riscv/core/ipi_clint.c.
 + *
-+ * Not supported: flash operations while CPU1 is running.
++ * Flash operations suspend the cache, so soc_mp_pause_others() parks the other
++ * CPU in IRAM for their duration (hooks of the HAL's cache_utils.c).
 + */
 +
 +#include <errno.h>
@@ -78,6 +79,8 @@ diff -ruN a/soc/espressif/esp32s31/smp.c b/soc/espressif/esp32s31/smp.c
 +#include <esp_attr.h>
 +#include <esp_cpu.h>
 +#include <esp_intr_alloc.h>
++#include <esp_rom_sys.h>
++#include <zephyr/drivers/interrupt_controller/intc_esp32.h>
 +#include <hal/cache_ll.h>
 +#include <hal/cpu_utility_ll.h>
 +#include <hal/interrupt_clic_ll.h>
@@ -90,11 +93,20 @@ diff -ruN a/soc/espressif/esp32s31/smp.c b/soc/espressif/esp32s31/smp.c
 +
 +#define IPI_SCHED     0
 +#define IPI_FPU_FLUSH 1
++#define IPI_PARK      2
 +
 +extern void __esp32s31_core1_start(void);
 +extern void ets_set_appcpu_boot_addr(uint32_t addr);
 +
 +static atomic_t cpu_pending_ipi[CONFIG_MP_MAX_NUM_CPUS];
++/* CPUs able to take an IPI; a CPU that is not up cannot be parked. */
++static volatile bool ipi_ready[CONFIG_MP_MAX_NUM_CPUS];
++
++/* Parking state, in internal RAM: it is polled with the cache disabled. */
++static atomic_t pause_lock;
++static unsigned int pause_key;
++static volatile bool park_request[CONFIG_MP_MAX_NUM_CPUS];
++static volatile bool parked[CONFIG_MP_MAX_NUM_CPUS];
 +
 +static inline uint32_t ipi_reg(unsigned int hart)
 +{
@@ -183,6 +195,72 @@ diff -ruN a/soc/espressif/esp32s31/smp.c b/soc/espressif/esp32s31/smp.c
 +}
 +#endif /* CONFIG_FPU_SHARING */
 +
++/*
++ * Wait in IRAM, interrupts off, until the CPU doing the flash operation is done.
++ * Nothing here may live in flash or PSRAM.
++ */
++static void IRAM_ATTR __noinline park_this_cpu(unsigned int id)
++{
++	unsigned int key = arch_irq_lock();
++
++	parked[id] = true;
++	while (park_request[id]) {
++	}
++	parked[id] = false;
++
++	arch_irq_unlock(key);
++}
++
++/*
++ * Park the other CPU. Must not be called with a spinlock or irq_lock() held:
++ * a CPU spinning on it with interrupts off could never take the IPI.
++ * Interrupts of the calling CPU stay disabled until soc_mp_resume_others().
++ */
++void IRAM_ATTR soc_mp_pause_others(void)
++{
++	unsigned int key;
++	unsigned int other;
++
++	/* Spin with interrupts on, so that the current owner can park us. */
++	for (;;) {
++		key = arch_irq_lock();
++		if (atomic_cas(&pause_lock, 0, 1)) {
++			break;
++		}
++		arch_irq_unlock(key);
++	}
++	pause_key = key;
++
++	other = _current_cpu->id ^ 1U;
++	if (other >= arch_num_cpus() || !ipi_ready[other]) {
++		return;
++	}
++
++	park_request[other] = true;
++	atomic_set_bit(&cpu_pending_ipi[other], IPI_PARK);
++	REG_WRITE(ipi_reg(_kernel.cpus[other].arch.hartid), 1);
++
++	while (!parked[other]) {
++		/* The other CPU may be waiting for our FPU content. */
++		arch_spin_relax();
++	}
++}
++
++void IRAM_ATTR soc_mp_resume_others(void)
++{
++	unsigned int other = _current_cpu->id ^ 1U;
++	unsigned int key = pause_key;
++
++	if (other < CONFIG_MP_MAX_NUM_CPUS && park_request[other]) {
++		park_request[other] = false;
++		while (parked[other]) {
++		}
++	}
++
++	atomic_clear(&pause_lock);
++	arch_irq_unlock(key);
++}
++
 +static void sched_ipi_handler(void *unused)
 +{
 +	ARG_UNUSED(unused);
@@ -201,14 +279,50 @@ diff -ruN a/soc/espressif/esp32s31/smp.c b/soc/espressif/esp32s31/smp.c
 +		arch_flush_local_fpu();
 +	}
 +#endif /* CONFIG_FPU_SHARING */
++	if (pending & ATOMIC_MASK(IPI_PARK)) {
++		park_this_cpu(_current_cpu->id);
++	}
 +}
 +
-+/* Allocate, on the calling CPU, the interrupt of its own FROM_CPU source. */
++/*
++ * The ISR table is shared by both cores and all 32 CPU interrupt lines are taken
++ * once the BLE controller is up. So CPU0 allocates one dedicated line and CPU1
++ * routes its own FROM_CPU source to that same line instead of allocating one.
++ * The line must not be shared: the dispatcher of a shared line holds irq_lock()
++ * while it runs the handlers, and a parked CPU would keep that lock.
++ */
++static int ipi_intno = -1;
++
++/* Set up the interrupt of this CPU's own FROM_CPU source. */
 +static int ipi_init_this_cpu(void)
 +{
-+	/* The two FROM_CPU sources are consecutive. */
-+	return esp_intr_alloc(ETS_CPU_INTR_FROM_CPU_0_SOURCE + csr_read(mhartid), 0,
-+			      sched_ipi_handler, NULL, NULL);
++	unsigned int hart = csr_read(mhartid);
++	int source = ETS_CPU_INTR_FROM_CPU_0_SOURCE + hart;
++	int ret;
++
++	if (hart == 0U) {
++		intr_handle_t handle;
++
++		ret = esp_intr_alloc(source, ESP_INTR_FLAG_LEVEL1, sched_ipi_handler, NULL,
++				     &handle);
++		if (ret == 0) {
++			ipi_intno = esp_intr_get_intno(handle);
++		}
++	} else if (ipi_intno >= 0) {
++		esp_rom_route_intr_matrix(hart, source, ipi_intno);
++		esp_cpu_intr_set_priority(ipi_intno, 1);
++		esp_cpu_intr_set_type(ipi_intno, ESP_CPU_INTR_TYPE_LEVEL);
++		esp_cpu_intr_enable(BIT(ipi_intno));
++		ret = 0;
++	} else {
++		ret = -ENODEV;
++	}
++
++	if (ret == 0) {
++		ipi_ready[_current_cpu->id] = true;
++	}
++
++	return ret;
 +}
 +
 +int arch_smp_init(void)
@@ -312,3 +426,16 @@ diff -ruN a/soc/espressif/esp32s31/start_core1.S b/soc/espressif/esp32s31/start_
 +	csrr a0, mhartid
 +	tail arch_secondary_cpu_init
 +	.size __esp32s31_core1_start, . - __esp32s31_core1_start
+diff -ruN a/subsys/bluetooth/Kconfig b/subsys/bluetooth/Kconfig
+--- a/subsys/bluetooth/Kconfig	2026-12-20 14:17:25.535421598 -0500
++++ b/subsys/bluetooth/Kconfig	2026-12-20 14:17:25.536818765 -0500
+@@ -8,7 +8,8 @@
+ 	bool "Bluetooth"
+ 	# Some BT threads use co-op priorities to implement critical sections,
+ 	# will need some refactoring to work on SMP systems.
+-	depends on !SMP
++	# ESP32-S31: the application keeps every cooperative thread on CPU0.
++	depends on !SMP || (SOC_ESP32S31_HPCORE && SCHED_CPU_MASK)
+ 	select NET_BUF
+ 	help
+ 	  This option enables Bluetooth support.

@@ -146,3 +146,32 @@ python3 scripts/send_audio.py --synth sweep --duration 5 --host 192.168.1.100
 # 3. Flash via USB-DBG (only when requested)
 ./scripts/flash.sh -c hp -p /dev/ttyACM0 -r dualcore_web_demo -m
 ```
+
+### SMP build (both HP cores, Wi-Fi off; experimental)
+
+```bash
+./scripts/build.sh -c hp -d build/dualcore_web_demo_smp dualcore_web_demo -- \
+  -DEXTRA_CONF_FILE=smp.conf -DEXTRA_DTC_OVERLAY_FILE=smp.overlay
+```
+
+`.agents/lib/check.sh dualcore_smp_build` builds this and the default variant. Design
+(`patches/zephyr/0007-soc-esp32s31-smp.patch`):
+
+- CPU1 has `zephyr,deferred-start`: `main()` starts it after all drivers are set up, so their
+  interrupts stay on CPU0. Cooperative threads (network, BLE, system work queue) are pinned to
+  CPU0 first; preemptible threads run on either core.
+- Flash operations park the other core in IRAM (`soc_mp_pause_others()`).
+- Upstream Zephyr disables Bluetooth under SMP; the patch allows it on the S31 with
+  `CONFIG_SCHED_CPU_MASK`, relying on the pinning above.
+- The reported CPU load is the mean of both cores (the UI and JSON name `cpu0` is unchanged).
+- The I2S driver keeps its GDMA and timer callbacks out of thread paths with `irq_lock()`,
+  which under SMP masks only the local CPU. `patches/zephyr/0008` takes the same (global)
+  lock in the callbacks; without it TX blocks were freed or relinked while the audio thread
+  on CPU1 queued one.
+- `smp.overlay` makes I2C0 (ES8311) and I2C1 (OLED) share one interrupt line. The I2C ISR
+  woke its waiter on every call, so OLED interrupts ended codec transfers early; a failed
+  ES8311 write leaves the microphone muted until the next `audio_codec_start()` (`fft_db`
+  stuck at -90 dBFS). `patches/zephyr/0009` ignores calls without an event of the controller.
+
+Internal SRAM: 442 112 of 484 272 B. On the board 2026-12-20: `dualcore_web_demo_fft` 13/14 at
+`vol=85` (the miss was one reading taken by room noise), `audio_rx_err`/`audio_tx_err` 0.
