@@ -805,9 +805,12 @@ static void start_zperf_servers(void)
 #ifdef CONFIG_SMP
 /* Preemptible threads that must stay on CPU0: the Wi-Fi blob task and the thread that calls
  * the Wi-Fi driver. The blob masks its interrupt with esprv_int_disable(), which acts on the
- * calling CPU, and its interrupt is allocated on CPU0.
+ * calling CPU, and its interrupt is allocated on CPU0. The BLE low-priority work queue and
+ * the esp_timer thread are kept there as a precaution. "http_server_tid" (TLS) is pinned
+ * because with it on CPU1 the BLE controller blob calls abort() within 1-4 min of BLE audio
+ * streaming plus HTTPS load (bisected, root cause not found; see the SMP follow-up plan).
  */
-static const char *const cpu0_thread_names[] = { "wifi", "wifi_ctrl" };
+static const char *const cpu0_thread_names[] = { "wifi", "wifi_ctrl", "BT LW WQ", "esp_timer", "http_server_tid" };
 
 /** Pinning pass state for pin_cpu0_thread(). */
 struct pin_pass {
