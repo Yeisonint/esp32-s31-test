@@ -10,7 +10,7 @@
 #include <zephyr/drivers/uart.h>
 #include <zephyr/sys/reboot.h>
 
-#include "cpu1_probe.h"
+#include "smp_probe.h"
 
 /* Sleep while watching the console: 'r' requests a warm reboot. */
 static void sleep_watching_console(const struct device *console, int ms)
@@ -44,11 +44,11 @@ int main(void)
 	printf("  I2C1 (SSD1306 128x32 OLED): %s\n",
 	       device_is_ready(i2c_dev) ? "ready" : "not ready");
 
-	(void)cpu1_probe_run(); /* The result is in its summary line. */
+	(void)smp_probe_run(); /* The result is in its summary line. */
 
 	while (1) {
-		printf("[HP core] heartbeat #%u (CPU1 counter %u)\n", count++,
-		       cpu1_probe_heartbeat());
+		printf("[HP core] heartbeat #%u (main on CPU%u)\n", count++,
+		       arch_curr_cpu()->id);
 		sleep_watching_console(console, 2000);
 	}
 

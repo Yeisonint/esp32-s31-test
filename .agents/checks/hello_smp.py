@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Warm-reboot the flashed hello_dualcore N times and check the CPU1 probe line each time.
+"""Warm-reboot the flashed hello_dualcore N times and check the SMP probe line each time.
 
 Writes to the console only the 'r' that asks the app to reboot. Exit status 1 on any failure.
 
-Usage: hello_cpu1.py [reboots]      Environment: BOARD_PORT (default /dev/ttyACM0).
+Usage: hello_smp.py [reboots]      Environment: BOARD_PORT (default /dev/ttyACM0).
 """
 
 import os
@@ -22,13 +22,13 @@ def wait_probe(link, seconds=8):
     while time.time() < end:
         line = link.readline().decode(errors="replace").strip()
         booted = booted or "Booting Zephyr" in line
-        if booted and "CPU1 PROBE" in line:
+        if booted and "SMP PROBE" in line:
             return line
     return None
 
 
 def main():
-    reboots = int(sys.argv[1]) if len(sys.argv) > 1 else 20
+    reboots = int(sys.argv[1]) if len(sys.argv) > 1 else 50
     link = serial.Serial()
     link.port, link.baudrate, link.timeout = PORT, 115200, 0.2
     link.write_timeout = 2  # fails fast if the app does not read its console
@@ -41,7 +41,7 @@ def main():
             link.reset_input_buffer()
             link.write(b"r")
             line = wait_probe(link)
-            if line and "CPU1 PROBE OK" in line:
+            if line and "SMP PROBE OK" in line:
                 passed, last = passed + 1, line
             else:
                 print(f"reboot {i}: {line or 'no probe line'}")

@@ -1,0 +1,11 @@
+/* Upstream kernel tests on the CoreBoard: console on USB-Serial/JTAG. */
+/ {
+	chosen {
+		zephyr,console = &usb_serial;
+		zephyr,shell-uart = &usb_serial;
+	};
+};
+
+&usb_serial {
+	status = "okay";
+};

@@ -7,15 +7,21 @@ Dual-core Zephyr sysbuild example for **ESP32-S31-Function-CoreBoard-1** that bu
 
 ---
 
-## HP CPU1 Boot Proof (no SMP)
+## SMP on the two HP cores
 
-[`src/cpu1_probe.c`](./src/cpu1_probe.c) starts the second HP core without a kernel on it: the entry stub,
-stack and vector tables ([`src/cpu1_start.S`](./src/cpu1_start.S)) belong to the app, Zephyr stays single
-core on CPU0. At boot it checks cross-core interrupts in both directions, execution from flash and PSRAM
-coherence, then prints one `CPU1 PROBE OK|FAIL` line. CPU1 then increments the counter shown in the heartbeat.
+`CONFIG_SMP=y` runs one Zephyr kernel on both HP cores, through
+[`patches/zephyr/0007-soc-esp32s31-smp.patch`](../../patches/zephyr/0007-soc-esp32s31-smp.patch).
+At boot [`src/smp_probe.c`](./src/smp_probe.c) runs a pinned busy loop on each CPU, a cross-CPU semaphore
+ping-pong and FPU threads that migrate, then prints one `SMP PROBE OK|FAIL` line.
 
-Sending `r` on the console reboots the board (warm). `.agents/lib/check.sh hello_cpu1` does that 20 times
-and checks the probe line each time.
+Sending `r` on the console reboots the board (warm). `.agents/lib/check.sh hello_smp` does that 50 times
+and checks the probe line each time. `.agents/lib/check.sh smp_build` builds this app and the upstream
+kernel SMP, IPI and FPU sharing tests (console overlay in [`kernel_tests/`](./kernel_tests/)).
+
+The system timer tick runs on CPU0 only, so upstream `smp.test_smp_timer_cleanup_periodic_in_flight`
+(1 ms busy expiry every 1 ms) starves CPU0 and never finishes.
+
+Not supported yet: flash writes while SMP is on (CPU1 is not parked), Wi-Fi.
 
 ---
 

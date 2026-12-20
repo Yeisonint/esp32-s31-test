@@ -1,0 +1,314 @@
+diff -ruN a/drivers/interrupt_controller/intc_esp32.c b/drivers/interrupt_controller/intc_esp32.c
+--- a/drivers/interrupt_controller/intc_esp32.c	2026-12-20 13:48:31.695119528 -0500
++++ b/drivers/interrupt_controller/intc_esp32.c	2026-12-20 13:49:03.533247577 -0500
+@@ -225,12 +225,17 @@
+ /* Returns true if handler for interrupt is not the default unhandled interrupt handler */
+ static bool intr_has_handler(int intr, int cpu)
+ {
+-	/* Map the CPU line to the ISR table index. */
++#ifdef CONFIG_RISCV
++	ARG_UNUSED(cpu);
+ #ifdef CONFIG_RISCV_RESERVED_IRQ_ISR_TABLES_OFFSET
+ 	intr += CONFIG_RISCV_RESERVED_IRQ_ISR_TABLES_OFFSET;
+ #endif
+ 
++	/* The RISC-V ISR table has one entry per CPU line, shared by all CPUs. */
++	return _sw_isr_table[intr].isr != z_irq_spurious;
++#else
+ 	return _sw_isr_table[intr * CONFIG_MP_MAX_NUM_CPUS + cpu].isr != z_irq_spurious;
++#endif
+ }
+ 
+ static bool is_vect_desc_usable(struct vector_desc_t *vd, int flags, int cpu, int force)
+diff -ruN a/soc/espressif/esp32s31/CMakeLists.txt b/soc/espressif/esp32s31/CMakeLists.txt
+--- a/soc/espressif/esp32s31/CMakeLists.txt	2026-12-20 13:48:31.688193107 -0500
++++ b/soc/espressif/esp32s31/CMakeLists.txt	2026-12-20 13:49:03.532995981 -0500
+@@ -23,4 +23,5 @@
+   zephyr_library_sources_ifdef(CONFIG_POWEROFF ../common/poweroff.c)
+   zephyr_sources_ifdef(CONFIG_SOC_FAMILY_ESPRESSIF_ULP_ENABLED hpcore_init_ulp.c)
+   zephyr_sources_ifdef(CONFIG_RISCV_PMP pmp_regions.c)
++  zephyr_sources_ifdef(CONFIG_SMP smp.c start_core1.S)
+ endif()
+diff -ruN a/soc/espressif/esp32s31/Kconfig.defconfig b/soc/espressif/esp32s31/Kconfig.defconfig
+--- a/soc/espressif/esp32s31/Kconfig.defconfig	2026-12-20 13:48:31.692450982 -0500
++++ b/soc/espressif/esp32s31/Kconfig.defconfig	2026-12-20 13:49:03.533106115 -0500
+@@ -3,6 +3,9 @@
+ 
+ if SOC_SERIES_ESP32S31
+ 
++configdefault MP_MAX_NUM_CPUS
++	default 2 if SOC_ESP32S31_HPCORE && SMP
++
+ configdefault FPU
+ 	default y if SOC_ESP32S31_HPCORE
+ 
+diff -ruN a/soc/espressif/esp32s31/Kconfig.soc b/soc/espressif/esp32s31/Kconfig.soc
+--- a/soc/espressif/esp32s31/Kconfig.soc	2026-12-20 13:48:31.690333392 -0500
++++ b/soc/espressif/esp32s31/Kconfig.soc	2026-12-20 13:49:03.533057593 -0500
+@@ -26,6 +26,7 @@
+ config SOC_ESP32S31_HPCORE
+ 	bool
+ 	select SOC_ESP32S31
++	select PM_CPU_OPS if SMP
+ 	help
+ 	  This hidden configuration defines that build is targeted for HP CORE.
+ 
+diff -ruN a/soc/espressif/esp32s31/smp.c b/soc/espressif/esp32s31/smp.c
+--- a/soc/espressif/esp32s31/smp.c	1969-12-31 19:00:00.000000000 -0500
++++ b/soc/espressif/esp32s31/smp.c	2026-12-20 13:49:03.525195958 -0500
+@@ -0,0 +1,166 @@
++/*
++ * Copyright (c) 2026
++ * SPDX-License-Identifier: Apache-2.0
++ *
++ * SMP support for the two HP cores: CPU1 power on and cross-core interrupts.
++ * Derived from the ESP32-P4 SMP RFC (zephyr PR #126531); the FPU flush IPI
++ * follows arch/riscv/core/ipi_clint.c.
++ *
++ * Not supported: flash operations while CPU1 is running.
++ */
++
++#include <errno.h>
++#include <zephyr/kernel.h>
++#include <zephyr/drivers/pm_cpu_ops.h>
++#include <zephyr/sys/atomic.h>
++#include <kernel_arch_interface.h>
++#include <ipi.h>
++
++#include <esp_attr.h>
++#include <esp_cpu.h>
++#include <esp_intr_alloc.h>
++#include <hal/cache_ll.h>
++#include <hal/cpu_utility_ll.h>
++#include <hal/interrupt_clic_ll.h>
++#include <riscv/interrupt.h>
++#include <soc/hp_sys_clkrst_reg.h>
++#include <soc/hp_system_reg.h>
++#include <soc/interrupts.h>
++
++BUILD_ASSERT(CONFIG_MP_MAX_NUM_CPUS <= 2, "ESP32-S31 has 2 HP cores");
++
++#define IPI_SCHED     0
++#define IPI_FPU_FLUSH 1
++
++extern void __esp32s31_core1_start(void);
++extern void ets_set_appcpu_boot_addr(uint32_t addr);
++
++static atomic_t cpu_pending_ipi[CONFIG_MP_MAX_NUM_CPUS];
++
++static inline uint32_t ipi_reg(unsigned int hart)
++{
++	return hart == 0 ? HP_SYSTEM_CPU_INT_FROM_CPU_0_REG : HP_SYSTEM_CPU_INT_FROM_CPU_1_REG;
++}
++
++int pm_cpu_on(unsigned long cpuid, uintptr_t entry_point)
++{
++	/* The generic entry point is CPU0's boot path; use our own stub. */
++	ARG_UNUSED(entry_point);
++
++	if (cpuid != 1U) {
++		return -EINVAL;
++	}
++
++	/* CPU1 has been held in reset since __esp_platform_app_start(). */
++	for (int i = 0; i < ETS_MAX_INTR_SOURCE; i++) {
++		interrupt_clic_ll_route(1, i, ETS_INVALID_INUM);
++	}
++	REG_WRITE(HP_SYSTEM_CPU_INT_FROM_CPU_1_REG, 0);
++
++	/* Same external memory view as CPU0 (the ICache bus is per core). */
++	cache_ll_l1_enable_bus(1, cache_ll_l1_get_enabled_bus(0));
++
++	REG_SET_BIT(HP_SYS_CLKRST_HPCORE1_CTRL0_REG, HP_SYS_CLKRST_REG_CORE1_CPU_CLK_EN);
++	REG_SET_BIT(HP_SYS_CLKRST_HPCORE1_CTRL0_REG, HP_SYS_CLKRST_REG_CORE1_CLIC_CLK_EN);
++	cpu_utility_ll_unstall_cpu(1);
++	ets_set_appcpu_boot_addr((uint32_t)__esp32s31_core1_start);
++	REG_CLR_BIT(HP_SYS_CLKRST_HPCORE1_CTRL0_REG, HP_SYS_CLKRST_REG_CORE1_GLOBAL_RST_EN);
++
++	return 0;
++}
++
++int pm_cpu_off(void)
++{
++	return -ENOTSUP;
++}
++
++/* Per-hart setup of CPU1, called by the entry stub with interrupts disabled. */
++void IRAM_ATTR esp32s31_core1_init(void)
++{
++	/* A later reset must not start CPU1 at a stale address. */
++	ets_set_appcpu_boot_addr(0);
++
++	/* PMA CSRs are per hart. Runs before the kernel sets up PMP. */
++	esp_cpu_configure_region_protection();
++
++	for (int i = 0; i < 32; i++) {
++		esprv_int_set_vectored(i, true);
++	}
++	esprv_int_set_threshold(0);
++}
++
++void arch_sched_directed_ipi(uint32_t cpu_bitmap)
++{
++	unsigned int key = arch_irq_lock();
++	unsigned int id = _current_cpu->id;
++	unsigned int num_cpus = arch_num_cpus();
++
++	for (unsigned int i = 0; i < num_cpus; i++) {
++		if ((i != id) && _kernel.cpus[i].arch.online && ((cpu_bitmap & BIT(i)) != 0)) {
++			atomic_set_bit(&cpu_pending_ipi[i], IPI_SCHED);
++			REG_WRITE(ipi_reg(_kernel.cpus[i].arch.hartid), 1);
++		}
++	}
++
++	arch_irq_unlock(key);
++}
++
++#ifdef CONFIG_FPU_SHARING
++void arch_flush_fpu_ipi(unsigned int cpu)
++{
++	atomic_set_bit(&cpu_pending_ipi[cpu], IPI_FPU_FLUSH);
++	REG_WRITE(ipi_reg(_kernel.cpus[cpu].arch.hartid), 1);
++}
++
++/*
++ * Serve a pending FPU flush request while waiting for a contended spinlock,
++ * otherwise the lock owner that wants our FPU content deadlocks with us.
++ */
++void arch_spin_relax(void)
++{
++	if (atomic_test_and_clear_bit(&cpu_pending_ipi[_current_cpu->id], IPI_FPU_FLUSH)) {
++		z_riscv_fpu_flush_thread(_current_cpu->arch.fpu_owner);
++	}
++}
++#endif /* CONFIG_FPU_SHARING */
++
++static void sched_ipi_handler(void *unused)
++{
++	ARG_UNUSED(unused);
++
++	REG_WRITE(ipi_reg(csr_read(mhartid)), 0);
++
++	atomic_val_t pending = atomic_clear(&cpu_pending_ipi[_current_cpu->id]);
++
++	if (pending & ATOMIC_MASK(IPI_SCHED)) {
++		z_sched_ipi();
++	}
++#ifdef CONFIG_FPU_SHARING
++	if (pending & ATOMIC_MASK(IPI_FPU_FLUSH)) {
++		/* Keep last: interrupts stay disabled until return. */
++		csr_clear(mstatus, MSTATUS_IEN);
++		arch_flush_local_fpu();
++	}
++#endif /* CONFIG_FPU_SHARING */
++}
++
++/* Allocate, on the calling CPU, the interrupt of its own FROM_CPU source. */
++static int ipi_init_this_cpu(void)
++{
++	/* The two FROM_CPU sources are consecutive. */
++	return esp_intr_alloc(ETS_CPU_INTR_FROM_CPU_0_SOURCE + csr_read(mhartid), 0,
++			      sched_ipi_handler, NULL, NULL);
++}
++
++int arch_smp_init(void)
++{
++	return ipi_init_this_cpu();
++}
++
++void smp_timer_init(void)
++{
++	/* Runs on CPU1 only; the system timer interrupt stays on CPU0. */
++	if (ipi_init_this_cpu() != 0) {
++		k_panic();
++	}
++}
+diff -ruN a/soc/espressif/esp32s31/soc.c b/soc/espressif/esp32s31/soc.c
+--- a/soc/espressif/esp32s31/soc.c	2026-12-20 13:48:31.685059903 -0500
++++ b/soc/espressif/esp32s31/soc.c	2026-12-20 13:49:03.532896803 -0500
+@@ -45,12 +45,12 @@
+ 			 : "t0");
+ #endif
+ 
+-	if (!IS_ENABLED(CONFIG_SMP)) {
+-		/* Keep CPU1 clock gated and in reset */
+-		REG_CLR_BIT(HP_SYS_CLKRST_HPCORE1_CTRL0_REG, HP_SYS_CLKRST_REG_CORE1_CPU_CLK_EN);
+-		REG_CLR_BIT(HP_SYS_CLKRST_HPCORE1_CTRL0_REG, HP_SYS_CLKRST_REG_CORE1_CLIC_CLK_EN);
+-		REG_SET_BIT(HP_SYS_CLKRST_HPCORE1_CTRL0_REG, HP_SYS_CLKRST_REG_CORE1_GLOBAL_RST_EN);
+-	}
++	/* Keep CPU1 clock gated and in reset. Under SMP, pm_cpu_on() releases it;
++	 * until then it must not run stale code left over from a warm reset.
++	 */
++	REG_CLR_BIT(HP_SYS_CLKRST_HPCORE1_CTRL0_REG, HP_SYS_CLKRST_REG_CORE1_CPU_CLK_EN);
++	REG_CLR_BIT(HP_SYS_CLKRST_HPCORE1_CTRL0_REG, HP_SYS_CLKRST_REG_CORE1_CLIC_CLK_EN);
++	REG_SET_BIT(HP_SYS_CLKRST_HPCORE1_CTRL0_REG, HP_SYS_CLKRST_REG_CORE1_GLOBAL_RST_EN);
+ 
+ 	core_intr_matrix_clear();
+ 
+diff -ruN a/soc/espressif/esp32s31/start_core1.S b/soc/espressif/esp32s31/start_core1.S
+--- a/soc/espressif/esp32s31/start_core1.S	1969-12-31 19:00:00.000000000 -0500
++++ b/soc/espressif/esp32s31/start_core1.S	2026-12-20 13:49:03.524324985 -0500
+@@ -0,0 +1,63 @@
++/*
++ * Copyright (c) 2026
++ * SPDX-License-Identifier: Apache-2.0
++ *
++ * Entry stub of HP CPU1 under SMP, derived from the ESP32-P4 SMP RFC
++ * (zephyr PR #126531). Lives in IRAM: CPU1 runs it before anything else.
++ */
++
++#include <zephyr/toolchain.h>
++#include <zephyr/arch/riscv/csr.h>
++
++#define CSR_MTVT	0x307
++#define MTVEC_MODE_CLIC	3
++#define MSTATUS_FS_INIT	0x2000
++
++GTEXT(__esp32s31_core1_start)
++GTEXT(esp32s31_core1_init)
++GTEXT(arch_secondary_cpu_init)
++GTEXT(_vector_table)
++GTEXT(_mtvt_table)
++GDATA(riscv_cpu_sp)
++GDATA(riscv_cpu_boot_flag)
++
++	.section .iram1.core1_start, "ax"
++	.balign 4
++	.global __esp32s31_core1_start
++	.type __esp32s31_core1_start, @function
++__esp32s31_core1_start:
++#ifdef CONFIG_RISCV_GP
++	.option push
++	.option norelax
++	la gp, __global_pointer$
++	.option pop
++#endif
++
++	csrci mstatus, MSTATUS_MIE
++
++	/* Top of this CPU's interrupt stack, set by arch_cpu_start(). */
++	la t0, riscv_cpu_sp
++	lw sp, 0(t0)
++
++	la t0, _vector_table
++	ori t0, t0, MTVEC_MODE_CLIC
++	csrw mtvec, t0
++	la t0, _mtvt_table
++	csrw CSR_MTVT, t0
++
++#ifdef CONFIG_FPU
++	li t0, MSTATUS_FS_INIT
++	csrs mstatus, t0
++	fscsr zero
++#endif
++
++	call esp32s31_core1_init
++
++	/* Tell CPU0 that this CPU is up. */
++	la t0, riscv_cpu_boot_flag
++	li t1, 1
++	sw t1, 0(t0)
++
++	csrr a0, mhartid
++	tail arch_secondary_cpu_init
++	.size __esp32s31_core1_start, . - __esp32s31_core1_start
