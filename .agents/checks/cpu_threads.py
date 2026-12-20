@@ -120,20 +120,28 @@ def measure(label, ip, seconds, mode):
 
         # Only threads seen in both snapshots: a truncated listing must not count lifetime cycles.
         delta = {key: after[key] - before[key] for key in after if key in before}
+        idle_keys = [key for key in delta if key[1].startswith("idle")]
+        # One idle thread per core: under SMP every core adds its own 16 MHz of cycles.
+        cores = max(len(idle_keys), 1)
         total = sum(delta.values())
         rate = total / (end - start) / 1e6
-        # The cycle counter runs at 16 MHz: anything far from it is a corrupted listing.
-        if min(delta.values(), default=-1) >= 0 and 10.0 < rate < 17.0:
+        # The cycle counter runs at 16 MHz per core: anything far from it is a corrupted listing.
+        if min(delta.values(), default=-1) >= 0 and 10.0 * cores < rate < 17.0 * cores:
             break
     else:
         print("%s: FAIL no consistent snapshot pair%s" % (label, note))
         return
 
-    idle = sum(v for (_, name), v in delta.items() if name.startswith("idle"))
-    shares = sorted(((100.0 * v / total, name) for (_, name), v in delta.items()), reverse=True)
-    print("%s%s: busy %.1f%%, %.1f of 16 Mcycles/s in %d threads | %s" % (
-        label, note, 100.0 * (total - idle) / total, rate, len(delta),
-        ", ".join("%s %.1f" % (n, s) for s, n in shares if s >= 0.5)))
+    window = (end - start) * 16e6
+    idle = sum(delta[key] for key in idle_keys)
+    per_core = ", ".join("%s %.1f%%" % (key[1].replace("idle", "cpu"), 100.0 * (1 - delta[key] / window))
+                         for key in sorted(idle_keys, key=lambda k: k[1]))
+    # Share of one core (100 = one core fully used), so SMP threads add up to cores * 100.
+    shares = sorted(((100.0 * v / window, name) for (_, name), v in delta.items()), reverse=True)
+    print("%s%s: busy %.1f%% of %d core(s) (%s) | %d threads | %s" % (
+        label, note, 100.0 * (total - idle) / (window * cores) if cores else 0.0, cores,
+        per_core or "no idle thread", len(delta),
+        ", ".join("%s %.1f" % (n, s) for s, n in shares if s >= 0.5 and not n.startswith("idle"))))
 
 
 def main():
