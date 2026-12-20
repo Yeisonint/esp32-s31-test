@@ -13,3 +13,8 @@ How to warn:
    conversation (Claude Code: `/clear`) and paste: `Read <file> and continue with <next step>`."
 3. For a different task, or above ~100k tokens, stop there and wait for the user's decision. Otherwise finish the current step.
 If the user prefers to stay, continue and do not repeat the warning until another condition becomes true.
+
+Plan lifecycle:
+- Delete a plan in `.agents/plans/` in the same task that completes it (every step done and verified) or when the user abandons it.
+- Before deleting, move what still matters (open items, measured numbers) to the app README or `hardware/`, and tell the user.
+- A plan with pending or unverified steps stays; say what is missing.
