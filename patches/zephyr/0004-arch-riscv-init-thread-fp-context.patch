@@ -1,0 +1,17 @@
+--- a/arch/riscv/core/thread.c	2026-12-20 10:13:18.506340429 -0500
++++ b/arch/riscv/core/thread.c	2026-12-20 10:13:18.513510075 -0500
+@@ -79,6 +79,14 @@
+ #if defined(CONFIG_FPU_SHARING)
+ 	/* thread birth happens through the exception return path */
+ 	thread->arch.exception_depth = 1;
++	/*
++	 * The thread object may live in memory that is not zeroed (e.g. a
++	 * heap). The first FPU trap loads this context, and a garbage fcsr
++	 * selects an invalid rounding mode, which makes the next FP
++	 * instruction fault as illegal.
++	 */
++	thread->arch.saved_fp_context = (struct z_riscv_fp_context){0};
++	thread->arch.fpu_recently_used = false;
+ #elif defined(CONFIG_FPU)
+ 	/* Unshared FP mode: enable FPU of each thread. */
+ 	stack_init->mstatus |= MSTATUS_FS_INIT;

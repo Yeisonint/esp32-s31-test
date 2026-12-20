@@ -77,12 +77,13 @@ static const struct gpio_dt_spec pa_ctrl =
 static const struct device *const es8311_dev = DEVICE_DT_GET(DT_NODELABEL(es8311));
 static const struct device *const i2s_dev = DEVICE_DT_GET(DT_NODELABEL(i2s0));
 
-#define AUDIO_I2S_BLOCKS      8U
-#define AUDIO_TX_TARGET_DEPTH (AUDIO_I2S_BLOCKS / 2U)
+#define AUDIO_RX_BLOCKS       4U
+#define AUDIO_TX_BLOCKS       6U
+#define AUDIO_TX_TARGET_DEPTH (AUDIO_TX_BLOCKS / 2U)
 
 /* DMA-capable internal SRAM slab pools (2048 B per block, 64-byte aligned) */
-K_MEM_SLAB_DEFINE_STATIC(i2s_rx_slab, AUDIO_BLOCK_BYTES, AUDIO_I2S_BLOCKS, 64);
-K_MEM_SLAB_DEFINE_STATIC(i2s_tx_slab, AUDIO_BLOCK_BYTES, AUDIO_I2S_BLOCKS, 64);
+K_MEM_SLAB_DEFINE_STATIC(i2s_rx_slab, AUDIO_BLOCK_BYTES, AUDIO_RX_BLOCKS, 64);
+K_MEM_SLAB_DEFINE_STATIC(i2s_tx_slab, AUDIO_BLOCK_BYTES, AUDIO_TX_BLOCKS, 64);
 
 /* Large PCM and DSP buffers placed in external PSRAM */
 static int16_t __attribute__((section(".ext_ram.bss"))) rec_pcm_buf[AUDIO_REC_MAX_SAMPLES];
@@ -566,7 +567,7 @@ static void generate_tx_block(int16_t *out_mono, const int16_t *mic_mono)
  */
 static int start_i2s_duplex(void)
 {
-	for (uint32_t i = 0U; i < AUDIO_I2S_BLOCKS / 2U; i++) {
+	for (uint32_t i = 0U; i < AUDIO_TX_TARGET_DEPTH; i++) {
 		void *tx_blk = NULL;
 
 		if (k_mem_slab_alloc(&i2s_tx_slab, &tx_blk, K_NO_WAIT) != 0) {
@@ -587,7 +588,7 @@ static int start_i2s_duplex(void)
  */
 static uint32_t tx_blocks_in_flight(void)
 {
-	return AUDIO_I2S_BLOCKS - k_mem_slab_num_free_get(&i2s_tx_slab);
+	return AUDIO_TX_BLOCKS - k_mem_slab_num_free_get(&i2s_tx_slab);
 }
 
 /**

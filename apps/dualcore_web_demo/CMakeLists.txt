@@ -24,6 +24,9 @@ zephyr_linker_sources(SECTIONS sections-rom.ld)
 zephyr_linker_section(NAME http_resource_desc_web_http KVMA FLASH GROUP RODATA_REGION
 		      SUBALIGN Z_LINK_ITERABLE_SUBALIGN)
 
+# Fail the link, not the boot, when the load image reaches MCUboot's DRAM.
+zephyr_linker_sources(SECTIONS sections-dram-limit.ld)
+
 # Portal page: gzip at build time into the build tree, embedded by web_server.c.
 set(gen_dir ${ZEPHYR_BINARY_DIR}/include/generated/web)
 generate_inc_file_for_target(app ${CMAKE_CURRENT_SOURCE_DIR}/web/index.html
