@@ -170,6 +170,12 @@ python3 scripts/send_audio.py --synth sweep --duration 5 --host 192.168.1.100
   mbedTLS heap, the PSA key slots and the PSA random generator are unlocked: parallel TLS
   handshakes on both cores corrupted the heap (load fault in AES-GCM, or `mbedtls_exit()`
   hanging the board).
+- System heap (80 KB, internal SRAM, full): the 10 static + 5 management Wi-Fi RX buffers of 1712 B each
+  took 25 KB of it. With TLS on CPU1 the handshake peaks left no room, `k_malloc()` returned NULL in the
+  BLE port (`hci_driver_vhci_tx`, `hci_driver_standard.c:93`, `assert(buf)`) and the board printed `abort()`.
+  `prj.conf` now uses 6 + 3 RX buffers. A system heap in PSRAM does not work (the BLE blob panics at boot),
+  and the SRAM has no room to grow it. `NET_SOCKETS_TLS_MAX_CONTEXTS=8` (was 6, below the 8 HTTP clients)
+  removes `Failed to allocate TLS context`. `smp_soak` 10 min passes with the HTTPS server on CPU1.
 - The reported CPU load is the mean of both cores (the UI and JSON name `cpu0` is unchanged).
 - The I2S driver keeps its GDMA and timer callbacks out of thread paths with `irq_lock()`,
   which under SMP masks only the local CPU. `patches/zephyr/0008` takes the same (global)
