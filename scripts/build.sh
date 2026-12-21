@@ -317,7 +317,8 @@ save_memory_report() {
     mkdir -p "${out_dir}/memory"
     awk -v dir="${out_dir}/memory" -v def="${APP_NAME}" '
         BEGIN { name = def }
-        /Performing build step for/ { split($0, q, "\047"); name = q[2] }
+        # Parallel ninja output can splice lines: take only a complete quoted name
+        /Performing build step for \047[A-Za-z0-9_.-]+\047/ { split($0, q, "\047"); name = q[2] }
         /^Memory region/ { file = dir "/" name ".txt"; printf "" > file; next }
         file != "" && /%/ { if ($2 != "0") printf "  %-18s %10s %-2s of %10s %-2s %7s\n", $1, $2, $3, $4, $5, $6 > file; next }
         { file = "" }
