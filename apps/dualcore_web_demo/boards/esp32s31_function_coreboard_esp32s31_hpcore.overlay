@@ -13,19 +13,11 @@
 		zephyr,console = &usb_serial;
 		zephyr,shell-uart = &usb_serial;
 		zephyr,display = &ili9341;
-		zephyr,ipc_shm = &ipc_shm;
-		zephyr,ipc = &mbox0;
 	};
 
 	zephyr,user {
 		tft-bl-gpios = <&gpio1 17 GPIO_ACTIVE_HIGH>;  /* GPIO49 */
 		pa-ctrl-gpios = <&gpio1 25 GPIO_ACTIVE_HIGH>; /* GPIO57: NS4150B PA_CTRL */
-	};
-
-	mbox-consumer {
-		compatible = "vnd,mbox-consumer";
-		mboxes = <&mbox0 0>, <&mbox0 1>;
-		mbox-names = "tx", "rx";
 	};
 
 	mipi_dbi_tft: mipi_dbi_tft {

@@ -11,7 +11,6 @@
 #include <zephyr/device.h>
 #include <zephyr/drivers/display.h>
 #include <zephyr/drivers/gpio.h>
-#include <zephyr/drivers/mbox.h>
 #include <zephyr/input/input.h>
 #include <zephyr/net/net_if.h>
 #include <zephyr/net/net_core.h>
@@ -31,8 +30,9 @@
 #include "app_state.h"
 #include "audio_dsp.h"
 #include "bt_audio.h"
-#include "ipc_shared.h"
 #include "led_ctrl.h"
+#include "ipc_shared.h"
+#include "lp_link.h"
 #include "tft_ui.h"
 #include "web_server.h"
 #include "wifi_ctrl.h"
@@ -55,9 +55,6 @@ static const struct device *tft_dev = DEVICE_DT_GET(DT_CHOSEN(zephyr_display));
 static const struct device *oled_dev = DEVICE_DT_GET(DT_NODELABEL(ssd1306));
 static const struct device *phy_dev = DEVICE_DT_GET(DT_NODELABEL(phy));
 static const struct device *touch_dev = DEVICE_DT_GET(DT_NODELABEL(xpt2046));
-
-static const struct mbox_dt_spec mbox_tx = MBOX_DT_SPEC_GET(DT_PATH(mbox_consumer), tx);
-static const struct mbox_dt_spec mbox_rx = MBOX_DT_SPEC_GET(DT_PATH(mbox_consumer), rx);
 
 static struct display_capabilities tft_cap;
 static struct display_capabilities oled_cap;
@@ -95,12 +92,6 @@ static int64_t ping_sent_ms;
 static bool ping_in_flight;
 static uint16_t ping_seq;
 
-static uint32_t lp_heartbeat_count;
-static int64_t lp_last_seen_ms = -1;
-static uint32_t lp_uptime_s;
-static uint32_t lp_wdt_timeouts;
-static bool lp_wdt_alert;
-static uint32_t hp_keepalive_seq;
 
 static uint32_t boot_btn_count;
 static uint16_t cpu0_load_pct;
@@ -234,44 +225,6 @@ static void oled_flush_cb(lv_display_t *disp, const lv_area_t *area, uint8_t *px
 
 	(void)display_write(dev, 0, 0, &desc, oled_fb);
 	lv_display_flush_ready(disp);
-}
-
-/**
- * @brief Mailbox RX callback receiving 1 Hz heartbeat signals from the LP core.
- *
- * @param dev Mailbox controller device.
- * @param channel_id RX mailbox channel index.
- * @param user_data Unused context pointer.
- * @param data Optional message payload.
- */
-static void lp_mbox_cb(const struct device *dev,
-		       mbox_channel_id_t channel_id,
-		       void *user_data,
-		       struct mbox_msg *data)
-{
-	ARG_UNUSED(dev);
-	ARG_UNUSED(channel_id);
-	ARG_UNUSED(user_data);
-
-	if (data != NULL && data->data != NULL &&
-	    data->size >= sizeof(struct lp_supervisor_msg)) {
-		const struct lp_supervisor_msg *msg =
-			(const struct lp_supervisor_msg *)data->data;
-
-		if (msg->magic == LP_IPC_MAGIC) {
-			lp_heartbeat_count = msg->lp_heartbeats;
-			lp_uptime_s = msg->lp_uptime_s;
-			lp_wdt_timeouts = msg->hp_wdt_timeouts;
-			lp_wdt_alert = (msg->hp_wdt_alert != 0U);
-			lp_last_seen_ms = k_uptime_get();
-			net_state_dirty = true;
-			return;
-		}
-	}
-
-	lp_heartbeat_count++;
-	lp_last_seen_ms = k_uptime_get();
-	net_state_dirty = true;
 }
 
 /**
@@ -602,14 +555,20 @@ void app_get_status_snapshot(struct app_status_snapshot *out)
 			       &all_stats, sizeof(all_stats));
 	}
 
+	struct lp_link_status lp;
+
 	k_mutex_lock(&state_lock, K_FOREVER);
 	memset(out, 0, sizeof(*out));
+	lp_link_get_status(&lp);
 	out->hp_uptime_ms = k_uptime_get();
-	out->lp_heartbeats = lp_heartbeat_count;
-	out->lp_last_seen_ms = lp_last_seen_ms;
-	out->lp_uptime_s = lp_uptime_s;
-	out->lp_wdt_timeouts = lp_wdt_timeouts;
-	out->lp_wdt_alert = lp_wdt_alert;
+	out->lp_heartbeats = lp.ticks;
+	out->lp_last_seen_ms = lp.last_seen_ms;
+	out->lp_uptime_s = (uint32_t)((uint64_t)lp.ticks * LP_PERIOD_US / USEC_PER_SEC);
+	out->lp_wdt_timeouts = lp.resets;
+	out->lp_wdt_reason = lp.reason;
+	memcpy(out->lp_max_silent_s, lp.max_silent_s, sizeof(out->lp_max_silent_s));
+	memcpy(out->lp_last_fault, lp.last_fault, sizeof(out->lp_last_fault));
+	out->lp_wdt_alert = lp.alert;
 	out->boot_btn_count = boot_btn_count;
 	out->smp_supported = IS_ENABLED(CONFIG_SMP);
 	out->cpu0_load_pct = cpu0_load_pct;
@@ -898,6 +857,7 @@ static void start_second_core(void)
  */
 int main(void)
 {
+	lp_link_init();
 	(void)gpio_pin_configure_dt(&tft_bl, GPIO_OUTPUT_ACTIVE);
 	k_sleep(K_MSEC(1500));
 
@@ -944,11 +904,6 @@ int main(void)
 	(void)audio_dsp_init();
 	(void)bt_audio_init();
 
-	/* Setup dual-core mailbox IPC with LP core */
-	if (mbox_register_callback_dt(&mbox_rx, lp_mbox_cb, NULL) == 0) {
-		(void)mbox_set_enabled_dt(&mbox_rx, true);
-	}
-
 	eth_iface = net_if_lookup_by_dev(DEVICE_DT_GET(DT_NODELABEL(eth)));
 
 	net_mgmt_init_event_callback(&if_mgmt_cb, net_event_handler,
@@ -987,13 +942,14 @@ int main(void)
 	int64_t next_phy_ms = 0;
 	int64_t next_ping_ms = k_uptime_get() + 1000;
 	int64_t next_refresh_ms = k_uptime_get() + 500;
-	int64_t next_mbox_ms = k_uptime_get() + 1000;
 	int64_t next_telem_ms = k_uptime_get() + 1000;
 	int64_t next_ui_ms = k_uptime_get() + UI_REFRESH_MS;
 	int64_t next_led_ms = k_uptime_get() + 80;
 
 	while (1) {
 		int64_t now = k_uptime_get();
+
+		lp_link_beat();
 
 		if (now >= next_phy_ms) {
 			next_phy_ms = now + 1000;
@@ -1017,20 +973,6 @@ int main(void)
 			net_refresh_needed = false;
 			next_refresh_ms = now + 500;
 			refresh_ipv4_state(eth_iface);
-		}
-
-		if (now >= next_mbox_ms) {
-			struct hp_alive_msg alive = {
-				.magic = LP_IPC_MAGIC,
-				.hp_seq = ++hp_keepalive_seq,
-			};
-			struct mbox_msg mmsg = {
-				.data = &alive,
-				.size = sizeof(alive),
-			};
-
-			(void)mbox_send_dt(&mbox_tx, &mmsg);
-			next_mbox_ms = now + 1000;
 		}
 
 		if (now >= next_telem_ms) {

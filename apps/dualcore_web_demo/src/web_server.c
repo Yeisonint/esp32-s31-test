@@ -217,6 +217,8 @@ static int build_status_json(void)
 		json_buf, sizeof(json_buf),
 		"{\"hp_uptime_ms\":%lld,\"lp_heartbeats\":%u,\"lp_last_seen_ms\":%lld,"
 		"\"lp_uptime_s\":%u,\"lp_wdt_timeouts\":%u,\"lp_wdt_alert\":%s,"
+		"\"lp_wdt_reason\":%u,"
+		"\"lp_max_silent_s\":[%u,%u,%u],\"lp_last_fault\":\"%s\","
 		"\"boot_btn_count\":%u,\"smp_supported\":%s,"
 		"\"cpu0_load_pct\":%u,\"fps\":%u,"
 		"\"sram_used_bytes\":%u,\"sram_total_bytes\":%u,"
@@ -244,6 +246,8 @@ static int build_status_json(void)
 		"\"led_b\":%u,\"led_brightness\":%u,\"fft_bins\":[",
 		(long long)ws_snap.hp_uptime_ms, ws_snap.lp_heartbeats, (long long)ws_snap.lp_last_seen_ms,
 		ws_snap.lp_uptime_s, ws_snap.lp_wdt_timeouts, ws_snap.lp_wdt_alert ? "true" : "false",
+		ws_snap.lp_wdt_reason, ws_snap.lp_max_silent_s[0], ws_snap.lp_max_silent_s[1],
+		ws_snap.lp_max_silent_s[2], ws_snap.lp_last_fault,
 		ws_snap.boot_btn_count, ws_snap.smp_supported ? "true" : "false",
 		ws_snap.cpu0_load_pct, ws_snap.fps,
 		ws_snap.sram_used_bytes, ws_snap.sram_total_bytes,

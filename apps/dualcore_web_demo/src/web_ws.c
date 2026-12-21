@@ -338,10 +338,12 @@ static void build_slow(struct jbuf *j)
 {
 	jadd(j, ",\"cpu0_load_pct\":%u,\"fps\":%u,\"sram_used_bytes\":%u,"
 		"\"sram_total_bytes\":%u,\"psram_used_bytes\":%u,\"psram_total_bytes\":%u,"
-		"\"lp_heartbeats\":%u,\"ping_ok\":%u,\"ping_fail\":%u,\"last_rtt_ms\":%lld,"
+		"\"lp_heartbeats\":%u,\"lp_wdt_timeouts\":%u,\"lp_wdt_reason\":%u,\"lp_last_fault\":\"%s\",\"ping_ok\":%u,\"ping_fail\":%u,\"last_rtt_ms\":%lld,"
 		"\"fft_us\":%u,\"pitch_us\":%u",
 	     snap.cpu0_load_pct, snap.fps, snap.sram_used_bytes, snap.sram_total_bytes,
-	     snap.psram_used_bytes, snap.psram_total_bytes, snap.lp_heartbeats, snap.ping_ok,
+	     snap.psram_used_bytes, snap.psram_total_bytes, snap.lp_heartbeats,
+	     snap.lp_wdt_timeouts, snap.lp_wdt_reason,
+	     snap.lp_last_fault, snap.ping_ok,
 	     snap.ping_fail, (long long)snap.last_rtt_ms, snap.fft_us, snap.pitch_us);
 }
 

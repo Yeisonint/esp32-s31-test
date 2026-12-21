@@ -80,7 +80,10 @@ struct app_status_snapshot {
 	uint32_t lp_heartbeats; /**< LP core heartbeat count */
 	int64_t lp_last_seen_ms; /**< LP core last seen timestamp */
 	uint32_t lp_uptime_s; /**< LP supervisor uptime in seconds */
-	uint32_t lp_wdt_timeouts; /**< HP watchdog timeout counter from LP supervisor */
+	uint32_t lp_wdt_timeouts; /**< HP resets forced by the LP supervisor since power-on */
+	uint32_t lp_wdt_reason; /**< Stalled sources of the last forced reset (enum lp_source) */
+	uint32_t lp_max_silent_s[3]; /**< Worst silence of main, CPU0, CPU1 in this boot */
+	char lp_last_fault[96]; /**< Last hang seen by the LP core, empty if none */
 	bool lp_wdt_alert; /**< True while LP supervisor flags an HP timeout */
 	uint32_t boot_btn_count; /**< HP GPIO61 BOOT button press count */
 	bool smp_supported; /**< True in the SMP build (both HP cores run Zephyr, smp.conf) */

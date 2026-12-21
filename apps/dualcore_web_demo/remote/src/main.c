@@ -1,96 +1,128 @@
 /*
  * Copyright (c) 2026
  * SPDX-License-Identifier: Apache-2.0
+ *
+ * LP core supervisor. It runs once per LP timer period and halts in between. It
+ * feeds the HP watchdog (MWDT0) armed by HP, and stops when an HP liveness
+ * counter has not moved for LP_WDT_TIMEOUT_S (LP_BOOT_TIMEOUT_S before its first
+ * report), so the watchdog resets the chip. Each such hang is logged.
+ * Any reset (reboot, esptool download mode) disarms MWDT0, which tells the LP
+ * core that HP is restarting rather than hung.
  */
 
 #include <zephyr/kernel.h>
-#include <zephyr/drivers/mbox.h>
+
+#include <hal/mwdt_ll.h>
+#include <ulp_lp_core_lp_timer_shared.h>
+#include <ulp_lp_core_memory_shared.h>
+#include <ulp_lp_core_utils.h>
 
 #include "../../src/ipc_shared.h"
 
-static volatile bool hp_ping_seen;
-static volatile uint32_t hp_last_seq;
-
 /**
- * @brief Handle incoming mailbox keepalive notification from HP core.
- * @param dev Mailbox device pointer.
- * @param channel_id Mailbox channel ID.
- * @param user_data User data pointer.
- * @param data Mailbox message payload containing struct hp_alive_msg.
+ * @brief Feed the HP watchdog.
  */
-static void lp_rx_callback(const struct device *dev,
-			   mbox_channel_id_t channel_id,
-			   void *user_data,
-			   struct mbox_msg *data)
+static void feed_hp_wdt(void)
 {
-	ARG_UNUSED(dev);
-	ARG_UNUSED(channel_id);
-	ARG_UNUSED(user_data);
-
-	if (data != NULL && data->data != NULL && data->size >= sizeof(struct hp_alive_msg)) {
-		const struct hp_alive_msg *alive = (const struct hp_alive_msg *)data->data;
-
-		if (alive->magic == LP_IPC_MAGIC) {
-			hp_last_seq = alive->hp_seq;
-		}
-	}
-	hp_ping_seen = true;
+	mwdt_ll_write_protect_disable(&TIMERG0);
+	mwdt_ll_feed(&TIMERG0);
+	mwdt_ll_write_protect_enable(&TIMERG0);
 }
 
 /**
- * @brief LP core supervisor entry point (1 Hz heartbeat and HP watchdog).
- * @return 0 on exit.
+ * @brief Store a hang in the event log, with the HP context of this moment.
+ *
+ * @param reason Mask of the stalled sources.
+ */
+static void log_event(uint32_t reason)
+{
+	volatile struct lp_state *st = LP_STATE;
+	volatile struct lp_event *ev = &st->log[st->resets % LP_LOG_LEN];
+	const volatile char *src = (const volatile char *)&st->now;
+	volatile char *dst = (volatile char *)&ev->ctx;
+
+	ev->reason = reason;
+	ev->boot_mask = 0U;
+	for (int i = 0; i < LP_SRC_COUNT; i++) {
+		if ((reason & BIT(i)) != 0U && st->beat[i] == 0U) {
+			ev->boot_mask |= BIT(i);
+		}
+	}
+	ev->boot_s = st->boot_s;
+	for (size_t i = 0; i < sizeof(struct lp_context); i++) {
+		dst[i] = src[i];
+	}
+	st->resets++;
+}
+
+/**
+ * @brief One supervision step: update the silence times and feed or starve the watchdog.
+ */
+static void supervise(void)
+{
+	volatile struct lp_state *st = LP_STATE;
+	uint32_t stalled = 0U;
+
+	if (st->magic != LP_STATE_MAGIC) {
+		return;
+	}
+	st->ticks++;
+
+	/*
+	 * expected == 0 after a stall: let the watchdog expire. A disarmed
+	 * watchdog means HP has not armed it yet or was reset.
+	 */
+	if (st->expected == 0U || !mwdt_ll_check_if_enabled(&TIMERG0)) {
+		return;
+	}
+	st->boot_s++;
+
+	for (int i = 0; i < LP_SRC_COUNT; i++) {
+		uint32_t beat = st->beat[i];
+
+		if ((st->expected & BIT(i)) == 0U) {
+			continue;
+		}
+		if (beat != st->last[i]) {
+			st->last[i] = beat;
+			st->silent_s[i] = 0U;
+			if (st->up_s[i] == 0U) {
+				st->up_s[i] = st->boot_s;
+			}
+			continue;
+		}
+		st->silent_s[i]++;
+		if (beat != 0U && st->silent_s[i] > st->max_silent_s[i]) {
+			st->max_silent_s[i] = st->silent_s[i];
+		}
+		if (st->silent_s[i] >= (beat != 0U ? LP_WDT_TIMEOUT_S : LP_BOOT_TIMEOUT_S)) {
+			stalled |= BIT(i);
+		}
+	}
+
+	if (stalled != 0U) {
+		log_event(stalled);
+		st->expected = 0U;
+		return;
+	}
+
+	feed_hp_wdt();
+}
+
+/**
+ * @brief LP core entry point, run again after every LP timer wakeup.
+ * @return 0 (not reached).
  */
 int main(void)
 {
-	const struct mbox_dt_spec tx_channel = MBOX_DT_SPEC_GET(DT_PATH(mbox_consumer), tx);
-	const struct mbox_dt_spec rx_channel = MBOX_DT_SPEC_GET(DT_PATH(mbox_consumer), rx);
-	uint32_t heartbeats = 0U;
-	uint32_t wdt_timeouts = 0U;
-	uint32_t silent_ticks = 0U;
-	bool hp_seen_once = false;
-	bool alert_latched = false;
+	ulp_lp_core_memory_shared_cfg_t *cfg = ulp_lp_core_memory_shared_cfg_get();
 
-	if (mbox_register_callback_dt(&rx_channel, lp_rx_callback, NULL) == 0) {
-		(void)mbox_set_enabled_dt(&rx_channel, true);
+	supervise();
+
+	if (cfg->sleep_duration_ticks != 0U) {
+		ulp_lp_core_lp_timer_set_wakeup_ticks(cfg->sleep_duration_ticks);
 	}
-
-	while (1) {
-		for (int i = 0; i < 20; i++) {
-			if (hp_ping_seen) {
-				hp_ping_seen = false;
-				hp_seen_once = true;
-				silent_ticks = 0U;
-				alert_latched = false;
-			}
-			k_busy_wait(50000);
-		}
-
-		heartbeats++;
-		if (hp_seen_once) {
-			silent_ticks++;
-			if (silent_ticks >= LP_WDT_TIMEOUT_TICKS && !alert_latched) {
-				wdt_timeouts++;
-				alert_latched = true;
-			}
-		}
-
-		struct lp_supervisor_msg msg = {
-			.magic = LP_IPC_MAGIC,
-			.lp_heartbeats = heartbeats,
-			.lp_uptime_s = heartbeats,
-			.hp_wdt_timeouts = wdt_timeouts,
-			.hp_last_seq = hp_last_seq,
-			.hp_wdt_alert = alert_latched ? 1U : 0U,
-			.reserved = {0U, 0U, 0U},
-		};
-		struct mbox_msg mbox_out = {
-			.data = &msg,
-			.size = sizeof(msg),
-		};
-
-		(void)mbox_send_dt(&tx_channel, &mbox_out);
-	}
+	ulp_lp_core_halt();
 
 	return 0;
 }

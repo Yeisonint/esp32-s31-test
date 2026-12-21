@@ -9,6 +9,7 @@ target_sources(app PRIVATE
   src/audio_dsp.c
   src/bt_audio.c
   src/led_ctrl.c
+  src/lp_link.c
   src/tft_ui.c
   src/web_server.c
   src/web_ws.c

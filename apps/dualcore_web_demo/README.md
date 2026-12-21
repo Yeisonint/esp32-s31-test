@@ -22,7 +22,7 @@ Dual-core Zephyr application (`hpcore` + `lpcore` via sysbuild and MCUboot) comb
 | **RGB LED** | WS2812 modes `Off`, `Solid`, `VU` and `Status`, color presets and brightness | TFT `BT/LED`, web `BT/LED` |
 | **Touch canvas** | Draw on the board screen and see the strokes in the browser (5 s fade) | Web `TOUCH` |
 | **BOOT button** | Counts presses of `GPIO61` | Web `TOUCH`, serial log |
-| **LP core supervisor** | 1 Hz heartbeat and watchdog that raises an alert when the HP core stops answering | TFT `SYS`, `/api/status` |
+| **LP core supervisor** | Sleeps between 1 s wakeups and resets the board when the HP main loop, CPU0 or CPU1 stops; counts the resets | TFT `SYS`, `/api/status`, shell `lp` |
 | **Telemetry** | CPU0 load, LVGL FPS, SRAM/PSRAM use, FFT time, Ethernet traffic | TFT `SYS`, web `SYS` |
 | **Serial shell** | Zephyr shell with `net`, `i2c`, `spi`, `gpio` and `device` commands | USB serial console |
 
@@ -35,7 +35,7 @@ On WSL2 the check runs its web and audio tests with the Windows Python, to avoid
 ## Design Decisions
 
 - The HTTP API has no authentication and does not validate `Origin`/`Host`: the board is meant for a protected local network only. Anyone who reaches it can control it and record from the microphone.
-- The LP core supervisor busy-waits. It works, and the power saving of a sleep mode has not been measured.
+- The LP core halts between LP timer wakeups; the power saving has not been measured. A hang before `main()` is not detected. No LP-controlled LED (the on-board WS2812 is on `GPIO60`, outside the LP domain) and no LP GPIO wake-up source yet.
 - The build keeps speed optimization (`-O2`). `-Os` was estimated to save about 14 KiB of internal SRAM and 200 KiB of flash, with untested effect on frame rate; reconsider it if SRAM runs out.
 - Build with `-c hp`: sysbuild includes the LP image (`remote/`), and a standalone `-c lp` or `-c both` build fails for this app.
 
@@ -47,7 +47,7 @@ On WSL2 the check runs its web and audio tests with the Windows Python, to avoid
 | **HP Core 0** (`esp32s31/hpcore`) | `audio_dsp_tid` (prio 3) | 48 kHz / 16-bit full-duplex `I2S0` + `ES8311` (`I2C0` `0x18`) + `NS4150B` speaker amp (`PA_CTRL GPIO57`), PSRAM mic recording & song/stream playback, 4096-point Hann-windowed FPU FFT (32 spectrum bins, peak Hz, dBFS, compute us) |
 | **HP Core 0** (`esp32s31/hpcore`) | HTTPS server and `dualcore_ws_tid` (both prio 6) & BLE host | TCP port `443` (`80` redirects): web portal (`/`), `/docs`, `/api/*`, WAV export, streamed PCM song/live upload (`web_server.c`), WebSocket push (`web_ws.c`), and BLE active scan + ACL link (`bt_audio.c`) |
 | **HP Core 1** | Default build: not active. SMP build: preemptible threads | Upstream Zephyr runs the S31 single core, so the default build keeps CPU1 in reset and all HP workloads share HP Core 0. The SMP build (see "SMP build") starts CPU1 with `patches/zephyr/0007`: preemptible threads (`main`, `audio_dsp_tid`, HTTPS, WebSocket) run on either core; cooperative, `wifi` and `wifi_ctrl` threads stay on HP Core 0. The UI shows `SMP` or `1xHP`, JSON `smp_supported`. |
-| **LP Core** (`esp32s31/lpcore`) | Bare-metal LP loop (`remote/src/main.c`) | Supervisor role: 1 Hz heartbeat TX (`lp_supervisor_msg` over `&mbox0`), HP keepalive watchdog (`hp_alive_msg`, 5-tick timeout counter/alert), and LP uptime tracking. Note: `GPIO61` BOOT button (`sw0`, `&gpio1 29`) cannot be routed to the LP core (`lp_gpio` is limited to 8 LP domain pins), so BOOT presses are handled on HP Core 0. |
+| **LP Core** (`esp32s31/lpcore`) | Bare-metal, run on each LP timer wakeup (`remote/src/main.c`) | Supervisor, see "LP supervisor". `GPIO61` BOOT (`sw0`, `&gpio1 29`) cannot be routed to the LP core (`lp_gpio` has 8 LP domain pins), so BOOT presses are handled on HP. |
 
 ## Feature Notes & Known Platform Limitations
 
@@ -55,7 +55,7 @@ On WSL2 the check runs its web and audio tests with the Windows Python, to avoid
 - **HTTPS**: TLS 1.2, ECDHE-ECDSA P-256 with AES-128-GCM and server-side session cache. `scripts/gen_tls_cert.sh` creates a self-signed certificate inside the build tree (needs `openssl`); it is never committed and a pristine build creates a new one, so the browser warns again. Up to 5 TLS connections; the mbedTLS heap (192 KiB) is in PSRAM. A full handshake takes about 0.55 s (resumed: 31 ms). `CONFIG_PRIORITY_CEILING=4` keeps mutex priority inheritance from raising the HTTP server above the audio thread during a handshake; check with `.agents/lib/check.sh dualcore_web_demo_tls_audio <board-ip>`.
 - **Browser songs, live stream and PC microphone**: the portal decodes local audio files (MP3/WAV/OGG/AAC) to **48 kHz mono 16-bit PCM** with the Web Audio API before uploading, so no codec decoder runs on the MCU. Local files get a 10 s selection (slider or drag on the waveform) and only that part is uploaded or streamed. `PC mic` records up to 10 s with `getUserMedia` + AudioWorklet and plays it on the board after the PC microphone is closed, so there is no acoustic feedback. For the same reason the board microphone is never monitored on the on-board speaker (source `MIC` is only audible on the Bluetooth output).
 - **WS2812 RGB LED (`GPIO60`, RMT `led-strip`)**: Supports `Off`, `Solid` (custom RGB color), `VU Meter` (driven by live `fft_db`), and `Status` (recording blink red, BLE cyan, Ethernet+IP green, waiting amber) with `5–100%` brightness control. Boots in `Off` with green (`0x00E676`) preselected for `Solid`.
-- **SRAM & PSRAM layout**: Internal SRAM keeps only DMA- and ISR-critical memory (I2S `rx_slab`/`tx_slab`, Ethernet DMA descriptors/buffers, kernel thread stacks). All large audio/FFT/HTTP/WebSocket buffers, the touch history ring, CPU-only `.bss` libraries (LVGL, net, HTTP server, WebSocket, Bluetooth host/common, mbedTLS/PSA, zvfs, fs, input) and, through `CONFIG_SOC_FAMILY_ESPRESSIF_SPIRAM_NET_ALLOC` (local Zephyr patch `patches/zephyr/0002-*.patch`, applied by `scripts/build.sh`), the `net_buf`/`net_pkt` pools and network thread stacks live in the 16 MB PSRAM. This restores the tuned network budget (48/40 RX/TX net_bufs, 40 KiB TCP window) at ~92.5% internal SRAM with Wi-Fi station control (447 872 of 484 272 B, built with `CONFIG_SIZE_OPTIMIZATIONS`; system heap set to 80 KB with `CONFIG_HEAP_MEM_POOL_IGNORE_MIN` (BLE scan peak 70 KB, not yet measured with a Wi-Fi connection), 8 GDMA descriptors per channel, 6 Ethernet TX buffers; `.agents/checks/build_report.sh dualcore_web_demo` lists the consumers; the Zephyr HTTP server with WebSocket support costs about 22 KB over the previous hand-written server, TLS about 7 KB more). Ethernet DMA RX buffers are 4 (12 before Wi-Fi): they are initialized `DRAM_ATTR` data loaded by MCUboot, and 30 buffers grow the DRAM load segment into the running bootloader so the board hangs at boot. The exact boundary is unknown (images ending slightly above MCUboot's `dram_seg` start, `0x2f03f250`, do boot); `sections-dram-limit.ld` fails the link above `0x2f040600`, the highest load end verified on the board. `CONFIG_NET_ZPERF` stays disabled. Measured over Gigabit Ethernet (`dualcore_web_demo_throughput` and `_latency` checks): HTTPS upload ~250-310 kB/s, download ~175-190 kB/s, 15 FPS, CPU0 ~60%; `-O2` with 8 RX buffers costs 21 KB more and measured no better. `patches/zephyr/0004-*.patch` zeroes the FPU context of new RISC-V threads: without it the Wi-Fi thread, whose object comes from the uncleared PSRAM heap, faults with an illegal instruction at boot. The `WIFI` web card scans, joins and forgets networks (`src/wifi_ctrl.c`). Credentials are stored in NVS (`storage_partition`), **unencrypted**, only after a successful connection and are rejoined at boot (retried every 15 s). WPA3-only networks cannot be joined (`CONFIG_ESP32_WIFI_ENABLE_WPA3_SAE` is off); WPA2/WPA3 mixed ones join as WPA2. Flash writes run on a private work queue with its stack in internal SRAM. The web portal has no authentication: anyone who can reach it can change or erase the Wi-Fi network. Not yet verified on the board.
+- **SRAM & PSRAM layout**: Internal SRAM keeps only DMA- and ISR-critical memory (I2S `rx_slab`/`tx_slab`, Ethernet DMA descriptors/buffers, kernel thread stacks). All large audio/FFT/HTTP/WebSocket buffers, the touch history ring, CPU-only `.bss` libraries (LVGL, net, HTTP server, WebSocket, Bluetooth host/common, mbedTLS/PSA, zvfs, fs, input, and the Wi-Fi blobs `libnet80211`/`libpp`, about 16 KB) and, through `CONFIG_SOC_FAMILY_ESPRESSIF_SPIRAM_NET_ALLOC` (local Zephyr patch `patches/zephyr/0002-*.patch`, applied by `scripts/build.sh`), the `net_buf`/`net_pkt` pools and network thread stacks live in the 16 MB PSRAM. This restores the tuned network budget (48/40 RX/TX net_bufs, 40 KiB TCP window) at ~92.5% internal SRAM with Wi-Fi station control (447 872 of 484 272 B, built with `CONFIG_SIZE_OPTIMIZATIONS`; system heap set to 96 KB with `CONFIG_HEAP_MEM_POOL_IGNORE_MIN` (see "SMP build"), 8 GDMA descriptors per channel, 6 Ethernet TX buffers; `.agents/checks/build_report.sh dualcore_web_demo` lists the consumers; the Zephyr HTTP server with WebSocket support costs about 22 KB over the previous hand-written server, TLS about 7 KB more). Ethernet DMA RX buffers are 4 (12 before Wi-Fi): they are initialized `DRAM_ATTR` data loaded by MCUboot, and 30 buffers grow the DRAM load segment into the running bootloader so the board hangs at boot. The exact boundary is unknown (images ending slightly above MCUboot's `dram_seg` start, `0x2f03f250`, do boot); `sections-dram-limit.ld` fails the link above `0x2f040600`, the highest load end verified on the board. `CONFIG_NET_ZPERF` stays disabled. Measured over Gigabit Ethernet (`dualcore_web_demo_throughput` and `_latency` checks): HTTPS upload ~250-310 kB/s, download ~175-190 kB/s, 15 FPS, CPU0 ~60%; `-O2` with 8 RX buffers costs 21 KB more and measured no better. `patches/zephyr/0004-*.patch` zeroes the FPU context of new RISC-V threads: without it the Wi-Fi thread, whose object comes from the uncleared PSRAM heap, faults with an illegal instruction at boot. The `WIFI` web card scans, joins and forgets networks (`src/wifi_ctrl.c`). Credentials are stored in NVS (`storage_partition`), **unencrypted**, only after a successful connection and are rejoined at boot (retried every 15 s). WPA3-only networks cannot be joined (`CONFIG_ESP32_WIFI_ENABLE_WPA3_SAE` is off); WPA2/WPA3 mixed ones join as WPA2. Flash writes run on a private work queue with its stack in internal SRAM. The web portal has no authentication: anyone who can reach it can change or erase the Wi-Fi network. Not yet verified on the board.
 - **Touch input**: the upstream XPT2046 driver reads only on a `T_PENIRQ` edge; `patches/zephyr/0003-*.patch` (applied by `scripts/build.sh`) keeps sampling every 15 ms while the pen is down. The driver reports X/Y plus `BTN_TOUCH=1` for every sample. Samples taken while the pen lands or lifts read far from the real point, so the overlay uses `z-threshold = 500` and `reads = 8`, and `touch_input_cb` accepts a press only after two consecutive samples agree within 20 px and drops single jumps over 48 px. The touch counter counts presses (not samples); history records press, release, and moves >= 3 px spaced >= 40 ms.
 - **Pitch vs FFT peak**: `pitch_hz` is a YIN fundamental estimate (mic or playback signal decimated 48 -> 12 kHz, 60-500 Hz range, refreshed about every 43 ms, `0` unless a voice is detected: YIN voiced, above -50 dBFS and at least 3 spectral harmonics, so pure tones do not count; held about 0.5 s. When set, web, TFT and OLED show it as the main value with a voice indicator, median of the last 3 voiced values). `fft_peak_hz` is the loudest FFT bin (11.7 Hz bins over an 85 ms window; power averaged over about 150 ms, sub-bin parabolic interpolation; `0` unless a tone stands about 15 dB above the mean bin power) and is usually a harmonic near the first formant for vowels, so it can read several times the real pitch. Cost is reported as `pitch_us`.
 - **TFT frame rate**: LVGL only redraws what changed, so the UI refresh period (`UI_REFRESH_MS`, 50 ms) caps the reported fps; the OLED refreshes every 150 ms. The SPI clock is 8 MHz (a full 240x320 frame takes about 154 ms), so large redraws limit the rate: the FFT bars are one custom-drawn object that only invalidates the strips that changed.
@@ -134,6 +134,38 @@ python3 scripts/send_audio.py movie.mkv --mode stream --gain-db 3      # paced l
 python3 scripts/send_audio.py --synth sweep --duration 5 --host 192.168.1.100
 ```
 
+## LP supervisor
+
+The LP core monitors both HP cores through `struct lp_state` in LP SRAM (`src/ipc_shared.h`, no
+mailbox). The main loop and one thread per HP CPU (main loop priority) each advance a counter. At the
+start of `main()` HP arms the TIMG0 watchdog (MWDT0, 5 s); the LP core wakes every second and feeds it.
+It stops feeding, so the chip resets, when a counter has not moved for 15 s, or has not reported at all
+60 s after `main()` (boot hang). Any other reset (flashing, esptool download mode) disarms MWDT0, so the
+LP core does not interrupt it. The LP watchdog (RWDT) is not used: it stayed armed in download mode.
+
+Information the LP core keeps:
+
+- Per source: beats, current and worst silence of this boot, seconds from `main()` to the first report.
+- The last 4 hangs: stalled sources, boot or run time, seconds since `main()`, the thread on each CPU and
+  the state of the main thread. HP samples this context every 500 ms (timer, plus each CPU sampling the
+  other).
+- Shell: `lp status` prints all of it; `lp hang <main|cpu0|cpu1|boot>` provokes a hang (test only).
+- `/api/status`: `lp_heartbeats`, `lp_wdt_timeouts`, `lp_wdt_reason` (bit 0 main loop, 1 CPU0, 2 CPU1),
+  `lp_wdt_alert`, `lp_max_silent_s` (main, CPU0, CPU1), `lp_last_fault` (also shown in the web page).
+- Counts and log survive watchdog resets; power-on clears them (esptool `watchdog-reset` can too).
+
+Limits: a hang before `main()` is not detected. A CPU0 stuck with interrupts off also stops the system
+tick, so all three sources stall (`main+cpu0+cpu1` means CPU0) and the thread names can be up to one
+sample old.
+
+Verify with `.agents/lib/check.sh lp_supervisor` (USB serial). On 2026-12-20 the SMP build recovered and
+logged main, CPU0, CPU1 and boot hangs, with no reset in 40 s of download mode. The single-core build
+compiles with this monitor but was last tested on the board before the log was added. `smp_flash` x100
+and 120 s of HTTPS load passed with no forced reset, also before the log was added.
+
+- Open after the 2026-12-20 SRAM and supervisor changes: saving Wi-Fi credentials and `smp_soak` were
+  not rerun; Ethernet upload read 136-237 kB/s against the ~250-310 kB/s above (no A/B comparison).
+
 ## Build and Flash
 
 ```bash
@@ -170,12 +202,16 @@ python3 scripts/send_audio.py --synth sweep --duration 5 --host 192.168.1.100
   mbedTLS heap, the PSA key slots and the PSA random generator are unlocked: parallel TLS
   handshakes on both cores corrupted the heap (load fault in AES-GCM, or `mbedtls_exit()`
   hanging the board).
-- System heap (80 KB, internal SRAM, full): the 10 static + 5 management Wi-Fi RX buffers of 1712 B each
-  took 25 KB of it. With TLS on CPU1 the handshake peaks left no room, `k_malloc()` returned NULL in the
-  BLE port (`hci_driver_vhci_tx`, `hci_driver_standard.c:93`, `assert(buf)`) and the board printed `abort()`.
-  `prj.conf` now uses 6 + 3 RX buffers. A system heap in PSRAM does not work (the BLE blob panics at boot),
-  and the SRAM has no room to grow it. `NET_SOCKETS_TLS_MAX_CONTEXTS=8` (was 6, below the 8 HTTP clients)
-  removes `Failed to allocate TLS context`. `smp_soak` 10 min passes with the HTTPS server on CPU1.
+- System heap (96 KB, internal SRAM). It holds only BLE controller and Wi-Fi driver blocks, so
+  nothing in it can move to PSRAM (a system heap there does not work: the BLE blob panics at boot).
+  Measured with `heap_usage` (60 s load): 61 KB after boot (about 40 KB BLE controller, the rest
+  Wi-Fi driver and coexistence task), 77-79 KB peak under HTTPS load, the growth being Wi-Fi
+  dynamic TX buffers; 18 KB stay free. With the former 80 KB heap the peak left 384 B after 82 min,
+  and before the Wi-Fi RX buffers were cut to 6 + 3 static, `k_malloc()` failed in the BLE port
+  (`hci_driver_vhci_tx`, `assert(buf)`, `abort()`). Dynamic Wi-Fi buffers are capped at 16 TX +
+  16 RX (default 32 + 32) so a traffic burst cannot drain the heap.
+  `NET_SOCKETS_TLS_MAX_CONTEXTS=8` (was 6, below the 8 HTTP clients) removes
+  `Failed to allocate TLS context`. `smp_soak` 10 min passed with the HTTPS server on CPU1.
 - The reported CPU load is the mean of both cores (the UI and JSON name `cpu0` is unchanged).
 - The I2S driver keeps its GDMA and timer callbacks out of thread paths with `irq_lock()`,
   which under SMP masks only the local CPU. `patches/zephyr/0008` takes the same (global)
@@ -186,8 +222,8 @@ python3 scripts/send_audio.py --synth sweep --duration 5 --host 192.168.1.100
   ES8311 write leaves the microphone muted until the next `audio_codec_start()` (`fft_db`
   stuck at -90 dBFS). `patches/zephyr/0009` ignores calls without an event of the controller.
 
-Internal SRAM: 482 389 of 484 272 B with Wi-Fi (`build_report.py dualcore_web_demo_smp`); the
-default build uses 455 516 B. On the board 2026-12-20: `dualcore_web_demo_fft` 13/14 at
+Internal SRAM (linker `sram0_0_seg`): 481 664 of 484 272 B with Wi-Fi on the SMP build (2 608 B free);
+the default build uses about 453 KB. On the board 2026-12-20: `dualcore_web_demo_fft` 13/14 at
 `vol=85` (the miss was one reading taken by room noise), `audio_rx_err`/`audio_tx_err` 0.
 With Wi-Fi: `smp_wifi` 10/10 reboot cycles (stored network, HTTPS on both interfaces, 566/0
 requests), `smp_flash` x100 under Wi-Fi load, `dualcore_web_demo_tls_audio` on both IPs OK.

@@ -142,7 +142,7 @@ function show(m){
 const s=st,f=(a,b)=>$(a).textContent=b,lm=s.led_mode,o=s.audio_out;
 f('hs','S31 | C:'+(s.cpu0_load_pct/10).toFixed(1)+'% '+s.fps+'FPS');
 f('link',s.link_up?'UP '+s.speed:'DOWN');f('ip',s.ip);
-f('lp',s.lp_heartbeats+' hb / '+(s.lp_wdt_alert?'WDT!':'OK')+' / '+(s.smp_supported?'SMP':'1xHP'));
+f('lp',s.lp_heartbeats+' hb / '+(s.lp_wdt_alert?'WDT!':'OK')+' / '+s.lp_wdt_timeouts+' resets'+(s.lp_last_fault?' ('+s.lp_last_fault+')':'')+' / '+(s.smp_supported?'SMP':'1xHP'));
 f('cpu',(s.cpu0_load_pct/10).toFixed(1)+'% '+s.fps+' FPS');
 f('mem','SRAM '+Math.round(s.sram_used_bytes/1024)+'/'+Math.round(s.sram_total_bytes/1024)+'K PSRAM '+Math.round(s.psram_used_bytes/1024)+'/'+Math.round(s.psram_total_bytes/1024)+'K');
 f('ping',s.ping_ok||s.ping_fail?'GW '+s.last_rtt_ms+'ms ok:'+s.ping_ok+' err:'+s.ping_fail:'waiting');
