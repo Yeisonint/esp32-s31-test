@@ -7,6 +7,7 @@ Log: ~/.cache/run-logs/smp_soak.log. Not covered: mbedTLS heap (not exported); p
 Usage: smp_soak.py <ethernet-ip> [minutes=60] [sample_seconds=30]
 """
 
+import atexit
 import base64
 import json
 import os
@@ -80,18 +81,35 @@ def ws_load(ip, stop, count):
             time.sleep(2)
 
 
-def ble_load(stop, count):
-    """Stream the BLE test melody from the Windows host in 5 min runs, reconnecting between runs."""
+def ble_load(stop, count, sender, lock):
+    """Stream the BLE test melody from the Windows host in 5 min runs, reconnecting between runs.
+
+    sender[0] is the running client, for ble_stop(); it would otherwise keep playing after the soak.
+    """
     python = shutil.which("py.exe")
     if python is None:
         sys.exit("FAIL py.exe not found: BLE client runs on the Windows host")
     while not stop.is_set():
-        with open("scripts/ble_send_audio.py", "rb") as script:
-            run = subprocess.run([python, "-", "--duration", "300"], stdin=script, capture_output=True,
-                                 text=True, errors="replace")
-        count[0 if run.returncode == 0 else 1] += 1
-        if run.returncode:
+        with open("scripts/ble_send_audio.py", "rb") as script, lock:
+            if stop.is_set():
+                break
+            sender[0] = subprocess.Popen([python, "-", "--duration", "300"], stdin=script,
+                                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        failed = sender[0].wait() != 0
+        if stop.is_set():
+            break
+        count[failed] += 1
+        if failed:
             time.sleep(5)
+
+
+def ble_stop(stop, sender, lock):
+    """Stop the load threads and kill the BLE client; killing py.exe also ends its Windows process."""
+    stop.set()
+    with lock:
+        if sender[0] is not None:
+            sender[0].kill()
+            sender[0].wait()
 
 
 def main():
@@ -108,7 +126,9 @@ def main():
     http_n, ws_n, ble_n = [0, 0], [0, 0], [0, 0]
     http_load([f"https://{wifi}/api/status", f"https://{wifi}/docs", f"https://{eth}/api/status"], stop, http_n)
     threading.Thread(target=ws_load, args=(eth, stop, ws_n), daemon=True).start()
-    threading.Thread(target=ble_load, args=(stop, ble_n), daemon=True).start()
+    sender, lock = [None], threading.Lock()
+    atexit.register(ble_stop, stop, sender, lock)
+    threading.Thread(target=ble_load, args=(stop, ble_n, sender, lock), daemon=True).start()
 
     problems, samples, misses = [], [], 0
     base = None
@@ -136,7 +156,7 @@ def main():
                       f"tx_err={st['audio_tx_err']} bt={st['bt_connected']} play={st['audio_playing']} "
                       f"http={http_n} ws={ws_n} ble={ble_n}\n")
             log.flush()
-    stop.set()
+    ble_stop(stop, sender, lock)
     if not samples:
         sys.exit("FAIL no telemetry sample")
     last = samples[-1]
