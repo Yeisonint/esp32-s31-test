@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """LP supervisor test on the board over USB serial.
 
-Forces a boot hang and a hang of the main loop and of each HP CPU (CPU1 on SMP builds) with the "lp hang" shell command and
+Forces boot hangs (before and after main()) and a hang of the main loop and of each HP CPU (CPU1 on SMP builds) with the "lp hang" shell command and
 expects the LP core to reset the board each time, then idles the chip in ROM
 download mode, where the LP core must not reset it. No flash writes.
 """
@@ -97,6 +97,18 @@ def main():
         after = wait_status(180, lambda s: s["resets"] >= before["resets"] + 2)
         check(after and "(boot)" in after["fault"],
               f"boot hang: reset and logged after {time.time() - start:.0f} s")
+
+    before = wait_status(90, lambda s: s["expected"] == mask)
+    if before:
+        start = time.time()
+        shell("lp hang early", 2)
+        shell("lp hang main", 2)  # first reset; the boot after it hangs before main()
+        time.sleep(30)  # past the first reset, inside the early hang
+        after = wait_status(120, lambda s: s["expected"] == mask
+                            and s["resets"] > before["resets"])
+        took = time.time() - start
+        check(after and took > 40 and after["resets"] == before["resets"] + 1,
+              f"hang before main(): board back after {took:.0f} s")
 
     before = wait_status(90, lambda s: s["expected"] == mask)
     if before:

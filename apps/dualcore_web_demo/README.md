@@ -137,8 +137,10 @@ python3 scripts/send_audio.py --synth sweep --duration 5 --host 192.168.1.100
 ## LP supervisor
 
 The LP core monitors both HP cores through `struct lp_state` in LP SRAM (`src/ipc_shared.h`, no
-mailbox). The main loop and one thread per HP CPU (main loop priority) each advance a counter. At the
-start of `main()` HP arms the TIMG0 watchdog (MWDT0, 5 s); the LP core wakes every second and feeds it.
+mailbox). In the kernel init (`PRE_KERNEL_2`, once the clock driver has reset TIMG0) HP arms the TIMG0 watchdog with a 30 s timeout, so a hang or fatal
+error before `main()` resets the board (not logged). The main loop and one thread per HP CPU (main loop
+priority) each advance a counter. At the
+start of `main()` HP re-arms the TIMG0 watchdog (MWDT0, 5 s); the LP core wakes every second and feeds it.
 It stops feeding, so the chip resets, when a counter has not moved for 15 s, or has not reported at all
 60 s after `main()` (boot hang). Any other reset (flashing, esptool download mode) disarms MWDT0, so the
 LP core does not interrupt it. The LP watchdog (RWDT) is not used: it stayed armed in download mode.
@@ -149,12 +151,13 @@ Information the LP core keeps:
 - The last 4 hangs: stalled sources, boot or run time, seconds since `main()`, the thread on each CPU and
   the state of the main thread. HP samples this context every 500 ms (timer, plus each CPU sampling the
   other).
-- Shell: `lp status` prints all of it; `lp hang <main|cpu0|cpu1|boot>` provokes a hang (test only).
+- Shell: `lp status` prints all of it; `lp hang <main|cpu0|cpu1|boot|early>` provokes a hang (test only).
 - `/api/status`: `lp_heartbeats`, `lp_wdt_timeouts`, `lp_wdt_reason` (bit 0 main loop, 1 CPU0, 2 CPU1),
   `lp_wdt_alert`, `lp_max_silent_s` (main, CPU0, CPU1), `lp_last_fault` (also shown in the web page).
 - Counts and log survive watchdog resets; power-on clears them (esptool `watchdog-reset` can too).
 
-Limits: a hang before `main()` is not detected. A CPU0 stuck with interrupts off also stops the system
+Limits: a hang in the ROM, in MCUboot or in the SoC code and drivers before `PRE_KERNEL_2` (PSRAM and
+clock init included) is not detected. A CPU0 stuck with interrupts off also stops the system
 tick, so all three sources stall (`main+cpu0+cpu1` means CPU0) and the thread names can be up to one
 sample old.
 

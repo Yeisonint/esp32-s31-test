@@ -23,6 +23,8 @@
 #define LP_WDT_TIMEOUT_S 15U
 /* MWDT0 timeout: the reset follows this long after the LP core stops feeding it */
 #define LP_HP_WDT_S      5U
+/* MWDT0 timeout from early kernel init until main() arms the supervised one */
+#define LP_EARLY_WDT_S   30U
 /* Time a source has to report for the first time after main() starts */
 #define LP_BOOT_TIMEOUT_S 60U
 #define LP_NAME_LEN      12

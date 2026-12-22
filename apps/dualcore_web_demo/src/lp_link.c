@@ -10,6 +10,7 @@
 #include <string.h>
 
 #include <hal/wdt_hal.h>
+#include <zephyr/init.h>
 #include <zephyr/kernel.h>
 #include <zephyr/kernel_structs.h>
 #include <zephyr/sys/printk.h>
@@ -23,9 +24,12 @@
 /* As urgent as the main loop: at the lowest priority, load alone starved it */
 #define BEAT_PRIO      CONFIG_MAIN_THREAD_PRIORITY
 #define CPU_COUNT      CONFIG_MP_MAX_NUM_CPUS
-/* MWDT0 prescaler of the Zephyr driver: 0.5 ms per tick */
+/* lp_state.hang_boot requests of "lp hang" */
+#define HANG_BOOT      1U
+#define HANG_EARLY     2U
+/* MWDT0 runs from the 40 MHz crystal: 1 ms per tick (measured on the board) */
 #define WDT_PRESCALER  40000
-#define WDT_TICKS_S    2000
+#define WDT_TICKS_S    1000
 
 /* Source to stall on purpose ("lp hang"), -1 for none */
 static volatile int hang_src = -1;
@@ -89,20 +93,73 @@ static void sample_timer_cb(struct k_timer *timer)
 static K_TIMER_DEFINE(sample_timer, sample_timer_cb, NULL);
 
 /**
- * @brief Arm MWDT0 to reset the system unless the LP core keeps feeding it.
+ * @brief Arm MWDT0 to reset the system unless it is fed within the timeout.
+ *
+ * @param timeout_s Seconds until the reset.
  */
-static void arm_hp_wdt(void)
+static void arm_hp_wdt(uint32_t timeout_s)
 {
 	wdt_hal_context_t hal;
 
 	wdt_hal_init(&hal, WDT_MWDT0, WDT_PRESCALER, false);
 	wdt_hal_write_protect_disable(&hal);
-	wdt_hal_config_stage(&hal, WDT_STAGE0, LP_HP_WDT_S * WDT_TICKS_S,
+	wdt_hal_config_stage(&hal, WDT_STAGE0, timeout_s * WDT_TICKS_S,
 			     WDT_STAGE_ACTION_RESET_SYSTEM);
 	wdt_hal_enable(&hal);
 	wdt_hal_feed(&hal);
 	wdt_hal_write_protect_enable(&hal);
 }
+
+/**
+ * @brief Disarm MWDT0.
+ */
+static void disarm_hp_wdt(void)
+{
+	wdt_hal_context_t hal;
+
+	wdt_hal_init(&hal, WDT_MWDT0, WDT_PRESCALER, false);
+	wdt_hal_write_protect_disable(&hal);
+	wdt_hal_disable(&hal);
+	wdt_hal_write_protect_enable(&hal);
+}
+
+/**
+ * @brief Cover the boot before main(): drivers and subsystems that hang or fault
+ * there would otherwise stop the board until a power cycle. MWDT0 runs on its own,
+ * the LP core is not loaded yet.
+ *
+ * @return 0.
+ */
+static int early_wdt_init(void)
+{
+	/* A mask left by the previous boot would make the LP core feed the watchdog */
+	if (LP_STATE->magic == LP_STATE_MAGIC) {
+		LP_STATE->expected = 0U;
+	}
+	arm_hp_wdt(LP_EARLY_WDT_S);
+	return 0;
+}
+
+/* Not earlier: the clock driver (PRE_KERNEL_1) resets TIMG0, which disarms MWDT0 */
+SYS_INIT(early_wdt_init, PRE_KERNEL_2, 0);
+
+/**
+ * @brief Test hook: hang before main() when "lp hang early" asked for it.
+ *
+ * @return 0.
+ */
+static int early_hang_init(void)
+{
+	if (LP_STATE->magic == LP_STATE_MAGIC && LP_STATE->hang_boot == HANG_EARLY) {
+		LP_STATE->hang_boot = 0U;
+		(void)arch_irq_lock();
+		while (true) {
+		}
+	}
+	return 0;
+}
+
+SYS_INIT(early_hang_init, APPLICATION, 99);
 
 /**
  * @brief Per-CPU liveness thread.
@@ -159,7 +216,6 @@ void lp_link_init(void)
 	memset((void *)&st->now, 0, sizeof(st->now));
 	hang = st->hang_boot != 0U;
 	st->hang_boot = 0U;
-	st->expected = BIT_MASK(1 + CPU_COUNT);
 	st->magic = LP_STATE_MAGIC;
 	main_tid = k_current_get();
 
@@ -182,10 +238,14 @@ void lp_link_init(void)
 		k_msleep(100);
 	}
 	if (st->ticks == ticks) {
+		/* Nothing would feed it: better unsupervised than a reset loop */
+		disarm_hp_wdt();
 		printk("[ERR] LP core not running, HP is not supervised\n");
 		return;
 	}
-	arm_hp_wdt();
+	arm_hp_wdt(LP_HP_WDT_S);
+	/* Only now, so the LP core does not feed while the watchdog is reconfigured */
+	st->expected = BIT_MASK(1 + CPU_COUNT);
 
 	if (hang) {
 		printk("[WARN] lp: hanging this boot on request\n");
@@ -288,14 +348,19 @@ static int cmd_lp_status(const struct shell *sh, size_t argc, char **argv)
 }
 
 /**
- * @brief Shell "lp hang <main|cpu0|cpu1|boot>": provoke a hang to test the monitor.
+ * @brief Shell "lp hang <main|cpu0|cpu1|boot|early>": provoke a hang to test the monitor.
  */
 static int cmd_lp_hang(const struct shell *sh, size_t argc, char **argv)
 {
 	ARG_UNUSED(argc);
 
+	if (strcmp(argv[1], "early") == 0) {
+		LP_STATE->hang_boot = HANG_EARLY;
+		shell_warn(sh, "next boot hangs before main(), reset after %u s", LP_EARLY_WDT_S);
+		return 0;
+	}
 	if (strcmp(argv[1], "boot") == 0) {
-		LP_STATE->hang_boot = 1U;
+		LP_STATE->hang_boot = HANG_BOOT;
 		shell_warn(sh, "next boot hangs, LP resets it after %u s: kernel reboot cold",
 			   LP_BOOT_TIMEOUT_S);
 		return 0;
@@ -314,6 +379,6 @@ static int cmd_lp_hang(const struct shell *sh, size_t argc, char **argv)
 
 SHELL_STATIC_SUBCMD_SET_CREATE(lp_cmds,
 	SHELL_CMD(status, NULL, "Supervisor state", cmd_lp_status),
-	SHELL_CMD_ARG(hang, NULL, "Hang <main|cpu0|cpu1|boot> (resets the board)", cmd_lp_hang, 2, 0),
+	SHELL_CMD_ARG(hang, NULL, "Hang <main|cpu0|cpu1|boot|early> (resets the board)", cmd_lp_hang, 2, 0),
 	SHELL_SUBCMD_SET_END);
 SHELL_CMD_REGISTER(lp, &lp_cmds, "LP core supervisor", NULL);
