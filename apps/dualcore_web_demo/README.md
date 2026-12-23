@@ -201,7 +201,7 @@ download mode.
 
 - CPU1 has `zephyr,deferred-start`: `main()` starts it after all drivers are set up, so their
   interrupts stay on CPU0. Cooperative threads (network, BLE, system work queue) are pinned to
-  CPU0 first; preemptible threads run on either core.
+  CPU0 first; preemptible threads run on either core. If one cannot be pinned, CPU1 stays off.
 - Flash operations park the other core in IRAM (`soc_mp_pause_others()`).
 - Upstream Zephyr disables Bluetooth and the Espressif Wi-Fi driver under SMP; `0007` and
   `patches/zephyr/0010` allow them on the S31 with `CONFIG_SCHED_CPU_MASK`, relying on the

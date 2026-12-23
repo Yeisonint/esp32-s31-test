@@ -770,12 +770,6 @@ static void start_zperf_servers(void)
  */
 static const char *const cpu0_thread_names[] = { "wifi", "wifi_ctrl", "BT LW WQ", "esp_timer" };
 
-/** Pinning pass state for pin_cpu0_thread(). */
-struct pin_pass {
-	int failed;  /**< Threads that could not be pinned (runnable) */
-	bool report; /**< Print each failure */
-};
-
 /**
  * @brief Tell whether a thread must stay on CPU0.
  * @param tid Thread to check.
@@ -804,47 +798,54 @@ static bool needs_cpu0(k_tid_t tid)
 }
 
 /**
- * @brief Pin a thread to CPU0 if needs_cpu0() says so.
+ * @brief Pin a thread to CPU0 if needs_cpu0() says so. Only valid before CPU1 starts.
  * @param thread    Thread visited by k_thread_foreach_unlocked().
- * @param user_data struct pin_pass of this pass.
+ * @param user_data int counting the threads that could not be pinned.
  */
 static void pin_cpu0_thread(const struct k_thread *thread, void *user_data)
 {
-	struct pin_pass *pass = user_data;
+	int *failed = user_data;
 	k_tid_t tid = (k_tid_t)thread;
 
 	if ((tid == k_current_get()) || !needs_cpu0(tid) || (thread->base.cpu_mask == BIT(0))) {
 		return;
 	}
 
-	/* Fails with -EINVAL while the thread is ready; the caller retries. */
 	int rc = k_thread_cpu_pin(tid, 0);
 
-	if (rc < 0) {
-		pass->failed++;
-		if (pass->report) {
-			const char *name = k_thread_name_get(tid);
+	/* A ready thread cannot be pinned: take it off the run queue meanwhile. It cannot
+	 * be running, as this thread holds the only online CPU.
+	 */
+	if (rc == -EINVAL) {
+		k_thread_suspend(tid);
+		rc = k_thread_cpu_pin(tid, 0);
+		k_thread_resume(tid);
+	}
 
-			printk("[SMP] cannot pin thread %s: %d\n",
-			       (name != NULL) ? name : "?", rc);
-		}
+	if (rc < 0) {
+		const char *name = k_thread_name_get(tid);
+
+		(*failed)++;
+		printk("[SMP] cannot pin thread %s: %d\n", (name != NULL) ? name : "?", rc);
 	}
 }
 
 /**
  * @brief Start CPU1 once all drivers have allocated their interrupts on CPU0.
+ *
+ * CPU1 stays off if a thread that must run on CPU0 cannot be pinned.
  */
 static void start_second_core(void)
 {
-	/* A ready thread cannot be pinned: sleep so that lower priority threads block. */
-	for (int attempt = 0; attempt < 20; attempt++) {
-		struct pin_pass pass = { .failed = 0, .report = (attempt == 19) };
+	int failed = 0;
 
-		k_thread_foreach_unlocked(pin_cpu0_thread, &pass);
-		if (pass.failed == 0) {
-			break;
-		}
-		k_msleep(10);
+	/* No other thread may change a thread's suspend state meanwhile. */
+	k_sched_lock();
+	k_thread_foreach_unlocked(pin_cpu0_thread, &failed);
+	k_sched_unlock();
+	if (failed != 0) {
+		printk("[SMP] CPU1 not started: %d threads not pinned\n", failed);
+		return;
 	}
 	k_smp_cpu_start(1, NULL, NULL);
 	printk("[SMP] %u CPUs online\n", arch_num_cpus());

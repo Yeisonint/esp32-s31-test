@@ -56,7 +56,7 @@ diff -ruN a/soc/espressif/esp32s31/Kconfig.soc b/soc/espressif/esp32s31/Kconfig.
 diff -ruN a/soc/espressif/esp32s31/smp.c b/soc/espressif/esp32s31/smp.c
 --- a/soc/espressif/esp32s31/smp.c	1969-12-31 19:00:00.000000000 -0500
 +++ b/soc/espressif/esp32s31/smp.c	2026-12-20 13:49:03.525195958 -0500
-@@ -0,0 +1,280 @@
+@@ -0,0 +1,293 @@
 +/*
 + * Copyright (c) 2026
 + * SPDX-License-Identifier: Apache-2.0
@@ -99,8 +99,10 @@ diff -ruN a/soc/espressif/esp32s31/smp.c b/soc/espressif/esp32s31/smp.c
 +extern void ets_set_appcpu_boot_addr(uint32_t addr);
 +
 +static atomic_t cpu_pending_ipi[CONFIG_MP_MAX_NUM_CPUS];
-+/* CPUs able to take an IPI; a CPU that is not up cannot be parked. */
++/* CPUs able to take an IPI. */
 +static volatile bool ipi_ready[CONFIG_MP_MAX_NUM_CPUS];
++/* CPU1 left reset: it runs from flash before its IPI is set up. */
++static volatile bool cpu1_released;
 +
 +/* Parking state, in internal RAM: it is polled with the cache disabled. */
 +static atomic_t pause_lock;
@@ -135,7 +137,14 @@ diff -ruN a/soc/espressif/esp32s31/smp.c b/soc/espressif/esp32s31/smp.c
 +	REG_SET_BIT(HP_SYS_CLKRST_HPCORE1_CTRL0_REG, HP_SYS_CLKRST_REG_CORE1_CLIC_CLK_EN);
 +	cpu_utility_ll_unstall_cpu(1);
 +	ets_set_appcpu_boot_addr((uint32_t)__esp32s31_core1_start);
++	/* Both at once: a flash operation that sees the flag waits for CPU1 with
++	 * interrupts off, so CPU1 must be out of reset by then.
++	 */
++	unsigned int key = arch_irq_lock();
++
++	cpu1_released = true;
 +	REG_CLR_BIT(HP_SYS_CLKRST_HPCORE1_CTRL0_REG, HP_SYS_CLKRST_REG_CORE1_GLOBAL_RST_EN);
++	arch_irq_unlock(key);
 +
 +	return 0;
 +}
@@ -232,8 +241,12 @@ diff -ruN a/soc/espressif/esp32s31/smp.c b/soc/espressif/esp32s31/smp.c
 +	pause_key = key;
 +
 +	other = _current_cpu->id ^ 1U;
-+	if (other >= arch_num_cpus() || !ipi_ready[other]) {
++	if (other >= arch_num_cpus() || (!ipi_ready[other] && !(other == 1U && cpu1_released))) {
 +		return;
++	}
++
++	/* A CPU1 still booting cannot be parked yet. */
++	while (!ipi_ready[other]) {
 +	}
 +
 +	park_request[other] = true;
