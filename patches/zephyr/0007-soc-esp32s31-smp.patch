@@ -56,7 +56,7 @@ diff -ruN a/soc/espressif/esp32s31/Kconfig.soc b/soc/espressif/esp32s31/Kconfig.
 diff -ruN a/soc/espressif/esp32s31/smp.c b/soc/espressif/esp32s31/smp.c
 --- a/soc/espressif/esp32s31/smp.c	1969-12-31 19:00:00.000000000 -0500
 +++ b/soc/espressif/esp32s31/smp.c	2026-12-20 13:49:03.525195958 -0500
-@@ -0,0 +1,293 @@
+@@ -0,0 +1,297 @@
 +/*
 + * Copyright (c) 2026
 + * SPDX-License-Identifier: Apache-2.0
@@ -73,6 +73,7 @@ diff -ruN a/soc/espressif/esp32s31/smp.c b/soc/espressif/esp32s31/smp.c
 +#include <zephyr/kernel.h>
 +#include <zephyr/drivers/pm_cpu_ops.h>
 +#include <zephyr/sys/atomic.h>
++#include <zephyr/sys/barrier.h>
 +#include <kernel_arch_interface.h>
 +#include <ipi.h>
 +
@@ -212,9 +213,12 @@ diff -ruN a/soc/espressif/esp32s31/smp.c b/soc/espressif/esp32s31/smp.c
 +{
 +	unsigned int key = arch_irq_lock();
 +
++	/* Our accesses to flash and PSRAM end before the cache goes away. */
++	barrier_dmem_fence_full();
 +	parked[id] = true;
 +	while (park_request[id]) {
 +	}
++	barrier_dmem_fence_full();
 +	parked[id] = false;
 +
 +	arch_irq_unlock(key);

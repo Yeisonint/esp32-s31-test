@@ -205,7 +205,8 @@ download mode.
 - Flash operations park the other core in IRAM (`soc_mp_pause_others()`).
 - Upstream Zephyr disables Bluetooth and the Espressif Wi-Fi driver under SMP; `0007` and
   `patches/zephyr/0010` allow them on the S31 with `CONFIG_SCHED_CPU_MASK`, relying on the
-  pinning above. The Wi-Fi blob task (`wifi`) and `wifi_ctrl` are also pinned to CPU0: the blob
+  pinning above. The Wi-Fi blob task (`wifi`), `wifi_ctrl` and the driver
+  event thread are also pinned to CPU0: the blob
   masks its interrupt with `esprv_int_disable()`, which acts on the calling CPU only.
 - mbedTLS / TF-PSA-Crypto are built with `MBEDTLS_THREADING_C` (`tls_threading/`,
   `src/tls_threading.c`, Zephyr mutexes). Zephyr has no option for it, and without it the

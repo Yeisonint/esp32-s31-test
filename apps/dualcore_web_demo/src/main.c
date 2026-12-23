@@ -762,13 +762,15 @@ static void start_zperf_servers(void)
 #endif
 
 #ifdef CONFIG_SMP
-/* Preemptible threads that must stay on CPU0: the Wi-Fi blob task and the thread that calls
- * the Wi-Fi driver. The blob masks its interrupt with esprv_int_disable(), which acts on the
+/* Preemptible threads that must stay on CPU0: the Wi-Fi blob task and the threads that call
+ * the Wi-Fi driver (application control and driver events). The blob masks its interrupt with esprv_int_disable(), which acts on the
  * calling CPU, and its interrupt is allocated on CPU0. The BLE low-priority work queue and
  * the esp_timer thread are kept there as a precaution. The HTTPS server thread ("http_server_tid")
  * is free to run on CPU1.
  */
-static const char *const cpu0_thread_names[] = { "wifi", "wifi_ctrl", "BT LW WQ", "esp_timer" };
+static const char *const cpu0_thread_names[] = {
+	"wifi", "wifi_ctrl", "esp32_wifi_event_tid", "BT LW WQ", "esp_timer",
+};
 
 /**
  * @brief Tell whether a thread must stay on CPU0.
