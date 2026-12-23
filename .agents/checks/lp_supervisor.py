@@ -97,6 +97,8 @@ def main():
         after = wait_status(180, lambda s: s["resets"] >= before["resets"] + 2)
         check(after and "(boot)" in after["fault"],
               f"boot hang: reset and logged after {time.time() - start:.0f} s")
+    else:
+        check(False, "board not ready before the boot hang test")
 
     before = wait_status(90, lambda s: s["expected"] == mask)
     if before:
@@ -109,6 +111,8 @@ def main():
         took = time.time() - start
         check(after and took > 40 and after["resets"] == before["resets"] + 1,
               f"hang before main(): board back after {took:.0f} s")
+    else:
+        check(False, "board not ready before the hang before main() test")
 
     before = wait_status(90, lambda s: s["expected"] == mask)
     if before:
@@ -121,6 +125,8 @@ def main():
         check(resets == before["resets"], "no LP reset while idle in download mode")
         esptool("default-reset", "watchdog-reset", "chip-id")
         check(wait_status(60) is not None, "board boots again")
+    else:
+        check(False, "board not ready before the download mode test")
 
     sys.exit(1 if failed else 0)
 
