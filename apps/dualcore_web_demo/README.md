@@ -233,7 +233,13 @@ download mode.
   ES8311 write leaves the microphone muted until the next `audio_codec_start()` (`fft_db`
   stuck at -90 dBFS). `patches/zephyr/0009` ignores calls without an event of the controller.
 
-Internal SRAM (linker `sram0_0_seg`): 481 664 of 484 272 B with Wi-Fi on the SMP build (2 608 B free);
+Audio DSP cost (2026-12-23, silent 440 Hz song, output off, idle / HTTP + WebSocket load):
+the FFT buffers are in PSRAM, so a busy second core slows `audio_dsp_tid` through memory contention.
+A real-input FFT (2048 complex points) plus `-O2` for `audio_dsp.c` took it from 18.4 / 26.6 % of a
+core to 11.1 / 16.9 % (`fft_us` median 5.8 / 7.2 ms to 2.6 / 3.7 ms), with identical spectrum bars.
+Measure with `.agents/lib/check.sh dualcore_web_demo_fft_load <board-ip>` (replaces the board song).
+
+Internal SRAM (linker `sram0_0_seg`): 481 792 of 484 272 B with Wi-Fi on the SMP build (2 480 B free);
 the default build uses about 453 KB. On the board 2026-12-20: `dualcore_web_demo_fft` 13/14 at
 `vol=85` (the miss was one reading taken by room noise), `audio_rx_err`/`audio_tx_err` 0.
 With Wi-Fi: `smp_wifi` 10/10 reboot cycles (stored network, HTTPS on both interfaces, 566/0

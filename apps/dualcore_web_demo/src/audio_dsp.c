@@ -127,8 +127,10 @@ static uint16_t pitch_hist[3];
 static uint16_t pitch_prev;
 static float __attribute__((section(".ext_ram.bss"))) fft_cos_tbl[AUDIO_FFT_SIZE / 2U];
 static float __attribute__((section(".ext_ram.bss"))) fft_sin_tbl[AUDIO_FFT_SIZE / 2U];
-static float __attribute__((section(".ext_ram.bss"))) fft_re[AUDIO_FFT_SIZE];
-static float __attribute__((section(".ext_ram.bss"))) fft_im[AUDIO_FFT_SIZE];
+/* The real FFT packs two samples into each complex point */
+#define FFT_CPLX_SIZE (AUDIO_FFT_SIZE / 2U)
+static float __attribute__((section(".ext_ram.bss"))) fft_re[FFT_CPLX_SIZE];
+static float __attribute__((section(".ext_ram.bss"))) fft_im[FFT_CPLX_SIZE];
 static float __attribute__((section(".ext_ram.bss"))) fft_pow[AUDIO_FFT_SIZE / 2U];
 static int16_t __attribute__((section(".ext_ram.bss"))) fft_hist[AUDIO_FFT_SIZE];
 /* First FFT bin of each spectrum bar, plus the end of the last one */
@@ -234,6 +236,10 @@ static void fft_init_tables(void)
 /**
  * @brief Run the FFT of the sample history and publish the bars and the peak.
  *
+ * The samples are real, so an N point transform is computed as an N/2 point complex
+ * FFT (even samples in the real part, odd ones in the imaginary part) followed by a
+ * split pass. This halves the work and the PSRAM footprint.
+ *
  * The window spans several RX blocks: it needs a gapless capture, see
  * CONFIG_I2S_ESP32_RX_RING_BLOCK_SIZE.
  */
@@ -241,16 +247,16 @@ static void compute_spectrum(void)
 {
 	uint32_t t0 = k_cycle_get_32();
 
-	for (uint32_t i = 0U; i < AUDIO_FFT_SIZE; i++) {
-		fft_re[i] = ((float)fft_hist[i] / 32768.0f) * fft_win[i];
-		fft_im[i] = 0.0f;
+	for (uint32_t i = 0U; i < FFT_CPLX_SIZE; i++) {
+		fft_re[i] = ((float)fft_hist[2U * i] / 32768.0f) * fft_win[2U * i];
+		fft_im[i] = ((float)fft_hist[2U * i + 1U] / 32768.0f) * fft_win[2U * i + 1U];
 	}
 
 	/* Bit-reversal permutation */
 	uint32_t j = 0U;
 
-	for (uint32_t i = 1U; i < AUDIO_FFT_SIZE; i++) {
-		uint32_t bit = AUDIO_FFT_SIZE >> 1U;
+	for (uint32_t i = 1U; i < FFT_CPLX_SIZE; i++) {
+		uint32_t bit = FFT_CPLX_SIZE >> 1U;
 
 		while ((j & bit) != 0U) {
 			j ^= bit;
@@ -269,11 +275,11 @@ static void compute_spectrum(void)
 	}
 
 	/* Iterative radix-2 Cooley-Tukey butterflies */
-	for (uint32_t len = 2U; len <= AUDIO_FFT_SIZE; len <<= 1U) {
+	for (uint32_t len = 2U; len <= FFT_CPLX_SIZE; len <<= 1U) {
 		uint32_t half = len >> 1U;
 		uint32_t step = AUDIO_FFT_SIZE / len;
 
-		for (uint32_t i = 0U; i < AUDIO_FFT_SIZE; i += len) {
+		for (uint32_t i = 0U; i < FFT_CPLX_SIZE; i += len) {
 			uint32_t tw = 0U;
 
 			for (uint32_t k = 0U; k < half; k++) {
@@ -303,7 +309,15 @@ static void compute_spectrum(void)
 	uint32_t peak_bin = first;
 
 	for (uint32_t k = first - 1U; k <= last + 1U; k++) {
-		float p = (fft_re[k] * fft_re[k] + fft_im[k] * fft_im[k]) / (norm * norm);
+		/* Split: spectra of the even and odd samples, then one more butterfly */
+		uint32_t m = (FFT_CPLX_SIZE - k) & (FFT_CPLX_SIZE - 1U);
+		float er = 0.5f * (fft_re[k] + fft_re[m]);
+		float ei = 0.5f * (fft_im[k] - fft_im[m]);
+		float odr = 0.5f * (fft_im[k] + fft_im[m]);
+		float odi = 0.5f * (fft_re[m] - fft_re[k]);
+		float xr = er + fft_cos_tbl[k] * odr - fft_sin_tbl[k] * odi;
+		float xi = ei + fft_cos_tbl[k] * odi + fft_sin_tbl[k] * odr;
+		float p = (xr * xr + xi * xi) / (norm * norm);
 
 		fft_pow[k] += FFT_AVG_ALPHA * (p - fft_pow[k]);
 	}

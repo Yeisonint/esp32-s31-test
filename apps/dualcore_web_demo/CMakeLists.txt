@@ -17,6 +17,9 @@ target_sources(app PRIVATE
   ../common/weact_tft/weact_tft_pads.c
 )
 
+# The DSP loops are CPU bound: build them for speed (the app default is -Os).
+set_source_files_properties(src/audio_dsp.c PROPERTIES COMPILE_OPTIONS -O2)
+
 # SMP build: mbedTLS / TF-PSA-Crypto locks (smp.conf sets CONFIG_TF_PSA_CRYPTO_USER_CONFIG_FILE).
 if(CONFIG_SMP AND CONFIG_TF_PSA_CRYPTO)
   target_sources(app PRIVATE src/tls_threading.c)
