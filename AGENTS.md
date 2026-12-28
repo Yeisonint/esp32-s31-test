@@ -25,7 +25,6 @@ ESP32-S31 Zephyr RTOS workspace for the `esp32s31_function_coreboard` (HP core `
   `fix(dualcore_web_demo): ...`, imperative, max 72 characters, no AI mentions or trailers. Never commit secrets, builds or graphs.
 - **Branch**: work and commit directly on `main`; create or switch to another branch only when the user asks for it.
 - Agent roles, models and quota: @.agents/rules/agents.md
-- When to warn the user to open a new conversation: @.agents/rules/context-budget.md
 
 ## Read when it applies
 - `.agents/rules/firmware-code.md`: before editing `apps/**` code, overlays, Kconfig or CMake (Claude Code loads it by path).
