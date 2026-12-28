@@ -6,25 +6,40 @@ Minimal **Zephyr RTOS** `.west` workspace for the **ESP32-S31-Function-CoreBoard
 
 ---
 
+## Applications & Highlights
+
+| App | Summary | Docs |
+| :--- | :--- | :--- |
+| **`apps/dualcore_web_demo`** | Dual-core Zephyr **SMP** (`CPU0` + `CPU1`) + **LP core supervisor** watchdog, RGMII Gigabit Ethernet + **Wi-Fi STA** (scan/join/NVS persistence), **HTTPS/WSS** control portal with embedded offline `/docs`, ES8311 48 kHz full-duplex audio, real-time 4096-point FPU FFT spectrum + YIN voice pitch detection, PSRAM recording & WAV export, HTTPS and BLE GATT audio streaming, 4-tab LVGL v9 ILI9341 touchscreen + SSD1306 OLED UI, WS2812 RGB LED modes, and serial shell. | [apps/dualcore_web_demo/README.md](./apps/dualcore_web_demo/README.md) |
+| **`apps/hello_dualcore`** | Minimal dual-core sysbuild starter (`hpcore` SMP + `lpcore` remote) with display overlay. | `apps/hello_dualcore/` |
+
+---
+
 ## Repository Layout
 
 ```text
 esp32-s31-test/
 ├── .agents/
+│   ├── checks/         # Automated build, host, and board verification checks (run via .agents/lib/check.sh)
 │   └── rules/          # Workspace agent rules (English-only repository policy)
 ├── manifest/
 │   └── west.yml        # West manifest with minimal ESP32-S31 allowlist
 ├── apps/
 │   ├── common/            # Shared peripheral helpers (WeAct TFT pad drive-strength fix)
-│   ├── dualcore_web_demo/ # Dual-core LVGL + XPT2046 touch + web portal, docs & zperf iperf3
+│   ├── dualcore_web_demo/ # Dual-core SMP LVGL + XPT2046 touch, Wi-Fi, HTTPS/WSS, BLE audio & docs
 │   └── hello_dualcore/    # Dual-core sysbuild starter (HP + LP) with display overlay
-├── hardware/           # Board/display docs, full pinouts, and reference images
+├── hardware/
+│   ├── enclosure/      # 3D-printable enclosure scripts and preview
+│   └── images/         # Board/display reference images and wiring docs
 ├── patches/
 │   └── zephyr/         # Local Zephyr patches applied automatically during builds
 ├── scripts/
-│   ├── setup.sh        # Initializes .venv, .west, modules, blobs, and Python deps
-│   ├── build.sh        # Builds an app for hpcore, lpcore, or both cores
-│   └── flash.sh        # Flashes a build and opens the serial monitor
+│   ├── setup.sh          # Initializes .venv, .west, modules, blobs, and Python deps
+│   ├── build.sh          # Builds an app for hpcore, lpcore, or both cores
+│   ├── flash.sh          # Flashes a build and opens the serial monitor
+│   ├── gen_tls_cert.sh   # Generates self-signed TLS cert/key headers for HTTPS portal
+│   ├── send_audio.py     # Uploads or streams PCM audio over HTTPS to the board
+│   └── ble_send_audio.py # Streams 8 kHz audio over BLE GATT to the board
 ├── .west/              # Local west configuration (gitignored)
 ├── .venv/              # Local Python virtual environment (gitignored)
 ├── zephyr/             # Zephyr tree (main branch, managed by west)
@@ -183,11 +198,9 @@ west flash -d build/dualcore_web_demo/hpcore --reset-type watchdog-reset
 
 Measure RGMII Gigabit Ethernet (`eth@20350000`, Motorcomm YT8531 PHY) TCP and UDP throughput using Zephyr's `zperf` subsystem with `iperf3` protocol compatibility (`CONFIG_NET_ZPERF_IPERF3=y`, TCP/UDP port `5201`).
 
-### 1. Built-in `dualcore_web_demo` Server (Auto-Started) or Standalone `zperf`
+### 1. Standalone `zperf` Sample (Recommended)
 
-`apps/dualcore_web_demo/` already enables `CONFIG_NET_ZPERF=y`, `CONFIG_NET_ZPERF_IPERF3=y`, and `CONFIG_NET_ZPERF_SERVER=y`, and automatically starts both TCP and UDP `iperf3` listeners on port `5201` at boot alongside the HTTP web portal.
-
-If you prefer Zephyr's standalone sample instead:
+`CONFIG_NET_ZPERF` is currently **disabled** in `apps/dualcore_web_demo/` to fit Wi-Fi, HTTPS/WSS, BLE, LVGL, and audio DSP within internal DRAM. Use Zephyr's standalone `zperf` sample to benchmark raw RGMII Ethernet throughput:
 
 ```bash
 ./scripts/build.sh -c hp zephyr/samples/net/zperf -- \
@@ -275,6 +288,26 @@ Generate the offline Read-the-Docs HTML site and single-file standalone document
 ```bash
 ./scripts/build.sh <my_app>
 ```
+
+---
+
+## Verification Checks
+
+Run repeatable build, host, and board checks through `.agents/lib/check.sh`:
+
+```bash
+.agents/lib/check.sh --list                        # List all available checks
+.agents/lib/check.sh build_report dualcore_web_demo # Flash/SRAM/PSRAM memory report
+.agents/lib/check.sh dualcore_web_demo_board <ip>  # Serial, HTTPS API, audio loopback & BLE test
+.agents/lib/check.sh smp_soak <ip>                 # Multi-core SMP soak test
+.agents/lib/check.sh lp_supervisor                 # LP core watchdog supervision test
+```
+
+---
+
+## Companion Project
+
+- Standalone ESP-IDF v6.1.1 bilingual voice assistant (**BEN**) built for the same board: [Yeisonint/ESP-assistant](https://github.com/Yeisonint/ESP-assistant)
 
 ---
 
